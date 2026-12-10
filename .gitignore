@@ -1,0 +1,18 @@
+node_modules/
+.env
+dist/
+uploads/
+*.zip
+# Images and media assets (not included in Git pushes)
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.webp
+*.svg
+*.ico
+*.tif
+*.tiff
+*.avif
+*.heic
