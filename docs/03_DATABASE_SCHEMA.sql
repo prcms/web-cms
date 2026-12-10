@@ -8,6 +8,10 @@
 -- Vocabulary (statuses, role ids, payment codes, scope types) matches
 -- 00_OVERVIEW.md section 3 exactly.
 --
+-- NOT EXECUTED where it was written (no MySQL available). Phase 1 acceptance
+-- check 2 runs it on a real MySQL 8 and any syntax fix is made there and
+-- recorded in PROGRESS.md.
+--
 -- DEVIATIONS FROM ERD Figure 3.16 (each is required by a design screen
 -- or a decision; the Corrections Register in 07 cites them):
 --  D1  workflow_stage points to office_type, not to a fixed office,
@@ -376,8 +380,9 @@ CREATE TABLE form_field_definition (
   input_type      ENUM('TEXT','TEXTAREA','DATE','SELECT','CHIPS','CHECKBOX','NUMBER') NOT NULL,
   source          ENUM('RECORD','INPUT') NOT NULL,     -- RECORD = read-only value from the student record
   record_attribute VARCHAR(40) NULL,                   -- full_name | student_number | college | program | department | modality | level | is_foreign | year_class | semester
-  options         JSON NULL,                           -- for SELECT / CHIPS
+  options         JSON NULL,                           -- for SELECT / CHIPS: [{"value":"OTHER","label":"Other"}]
   is_required     TINYINT(1) NOT NULL DEFAULT 0,
+  required_when  JSON NULL,                            -- e.g. {"field":"withdrawal_reason","equals":"OTHER"}
   max_length      SMALLINT UNSIGNED NULL,
   show_in_review  TINYINT(1) NOT NULL DEFAULT 1,
   help_en         VARCHAR(255) NULL,
@@ -501,7 +506,7 @@ CREATE TABLE clearance_request (
   CONSTRAINT fk_req_form FOREIGN KEY (form_type_id) REFERENCES form_type (form_type_id),
   CONSTRAINT fk_req_workflow FOREIGN KEY (workflow_id) REFERENCES workflow_definition (workflow_id),
   CONSTRAINT fk_req_college FOREIGN KEY (college_id) REFERENCES college (college_id),
-  CONSTRAINT ck_req_ref CHECK (status = 'DRAFT' OR reference_no IS NOT NULL OR (status = 'CANCELLED'))
+  CONSTRAINT ck_req_ref CHECK (status = 'DRAFT' OR reference_no IS NOT NULL OR status = 'CANCELLED')
 ) ENGINE=InnoDB;
 
 -- version_no 0 is the mutable working draft (kind DRAFT). Submit creates version 1
@@ -1195,6 +1200,8 @@ SELECT 'reminder.overdue_after_days', 'OFFICE_TYPE', office_type_id, JSON_OBJECT
   FROM office_type WHERE type_code IN ('FINANCIAL_SERVICES','FINANCIAL_INFORMATION_CENTER');
 
 -- Config keys read later by the app (set in 08 seed or on the settings screens):
+--   calendar.active_year                PLATFORM  {"value":2026}            (SA-16)
+--   calendar.active_semester_label      PLATFORM  {"value":"Semester II"}   (display only; student semester comes from the record)
 --   deadline.withdrawal_date            PLATFORM  {"value":"YYYY-MM-DD"}   (SA-16)
 --   lost_id.fee_amount                  PLATFORM or COLLEGE {"value":300}   (to confirm; DC-05)
 --   lost_id.payment_account             PLATFORM or COLLEGE {"value":"Bank, account no."}

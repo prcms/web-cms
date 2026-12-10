@@ -1,0 +1,1044 @@
+openapi: 3.0.3
+info:
+  title: AAU Configurable Student Clearance System API
+  version: 1.0.0-pilot
+  description: |
+    The contract between the React frontend and the Express backend. It is the most important file of the
+    document set: the frontend is built against mock responses of this file, the backend is built without
+    seeing the frontend, and every other file must agree with it. Vocabulary is fixed in `00_OVERVIEW.md`
+    section 3 and tables in `03_DATABASE_SCHEMA.sql`.
+
+    ## Conventions
+    * Base path `/api/v1`. JSON only, except file upload (multipart/form-data) and file download.
+    * Authentication: httpOnly cookie `aau_session` (JWT) issued by `POST /auth/google`. The session slides:
+      every authenticated call extends it by `session.inactivity_minutes` (30). After that: `401 SESSION_EXPIRED`.
+    * CSRF: every POST, PUT, PATCH and DELETE must send the header `X-Requested-With: aau-clearance`,
+      otherwise `403 CSRF_REJECTED`. The cookie is `SameSite=Lax`, `Secure` outside local development.
+    * Every operation has `x-roles` (who may call it) and `x-phase` (the build phase that implements it).
+      A caller outside `x-roles` gets `403 FORBIDDEN`. Scope (own college, own office, own request) is enforced
+      on top of role; a record outside the caller's scope answers `404 NOT_FOUND` (never reveal existence).
+    * Role aliases used in `x-roles`: `ANY_AUTHENTICATED` = any signed-in user; `OFFICE_ROLES` = every role with
+      `is_approving = 1` (`ROLE_DEPARTMENT_OFFICER`, `ROLE_FACULTY_ADVISOR`, `ROLE_ASSOCIATE_DEAN`,
+      `ROLE_LIBRARY_OFFICER`, `ROLE_STUDENT_SERVICES_OFFICER`, `ROLE_STUDENT_BUSINESS_AFFAIRS_OFFICER`,
+      `ROLE_FINANCE_OFFICER`, `ROLE_BOOKSTORE_OFFICER`, `ROLE_PROPERTY_OFFICER`, `ROLE_CAMPUS_POLICE_OFFICER`,
+      `ROLE_REGISTRAR_OFFICER`); `PUBLIC` = no sign-in. `ROLE_COLLEGE_ADMIN`, `ROLE_SYSTEM_ADMIN` and
+      `ROLE_STUDENT` are never in `OFFICE_ROLES` and can never approve or return (BR-007, FR-017).
+    * Errors: `{ "error": { "code": "...", "message": "...", "details": [ { "field": "...", "message": "..." } ] } }`.
+      Codes: `VALIDATION_FAILED` 422, `UNAUTHENTICATED` 401, `SESSION_EXPIRED` 401, `FORBIDDEN` 403,
+      `CSRF_REJECTED` 403, `NO_ROLE` 403, `DOMAIN_NOT_ALLOWED` 403, `ACCOUNT_INACTIVE` 403, `NOT_FOUND` 404,
+      `FILE_TOO_LARGE` 413, `UNSUPPORTED_FILE_TYPE` 415, `RATE_LIMITED` 429, and 409 conflicts:
+      `OPEN_REQUEST_EXISTS`, `REQUEST_NOT_EDITABLE`, `CANCEL_NOT_ALLOWED`, `TASK_NOT_PENDING`,
+      `PAYMENT_VERIFICATION_REQUIRED`, `PAYMENT_NOT_READY`, `WORKFLOW_INVALID`, `OFFICE_HAS_OPEN_TASKS`,
+      `COLLEGE_HAS_OPEN_REQUESTS`, `DUPLICATE_CODE`, `ROLE_COMBINATION_NOT_ALLOWED`, `ADMIN_ALREADY_EXISTS`,
+      `IMPORT_NOT_VALID`.
+    * Pagination: query `page` (default 1) and `pageSize` (default 20, max 100); responses carry
+      `page`, `pageSize`, `total`, `items`.
+    * Dates `YYYY-MM-DD`; timestamps ISO 8601 UTC (`2026-12-08T11:20:00.000Z`); the UI renders `8 Dec 2026, 14:20`
+      in Africa/Addis_Ababa. Ids are integers. Money is a number in ETB.
+    * Display text (office titles, form names, labels) is returned already resolved to the caller's language
+      (`en` in the pilot, falling back to English). Role codes are never shown to users.
+    * Examples use the demo scenario of `08_SEED_DATA_AND_DEMO_SCRIPT.md`; all data is fake.
+servers:
+  - url: http://localhost:4000/api/v1
+    description: Local development
+tags:
+  - { name: Meta }
+  - { name: Auth }
+  - { name: Me }
+  - { name: Notifications }
+  - { name: Announcements }
+  - { name: Lookups }
+  - { name: Student }
+  - { name: Files }
+  - { name: Public }
+  - { name: Office }
+  - { name: College }
+  - { name: Admin }
+  - { name: Dev }
+security:
+  - cookieAuth: []
+paths:
+  /health:
+    get:
+      tags: [Meta]
+      summary: Liveness and database check
+      operationId: getHealth
+      security: []
+      x-roles: [PUBLIC]
+      x-phase: 1
+      responses:
+        '200':
+          description: Service is up
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, database, time]
+                properties:
+                  status: { type: string, enum: [ok] }
+                  database: { type: string, enum: [up, down] }
+                  time: { type: string, format: date-time }
+              example: { status: ok, database: up, time: '2026-12-10T08:00:00.000Z' }
+
+  # ===================================================================== AUTH
+  /auth/google:
+    post:
+      tags: [Auth]
+      summary: Sign in with a Google ID token
+      description: |
+        Verifies the token with Google, checks that the email ends with `@aau.edu.et`, finds the user by email
+        (imported student or invited staff), checks an active role assignment exists, then sets the `aau_session`
+        cookie. First sign-in stores `google_subject` and moves `INVITED` to `ACTIVE`. Two-step verification is
+        enforced by the university's Google accounts, not here.
+      operationId: signInWithGoogle
+      security: []
+      x-roles: [PUBLIC]
+      x-phase: 2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [idToken]
+              properties:
+                idToken: { type: string }
+      responses:
+        '200':
+          description: Signed in
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionUser' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: |
+            `DOMAIN_NOT_ALLOWED` (email outside the university domain), `NO_ROLE` (no imported or invited
+            account, or no active assignment: the UI shows the "No role is assigned" page), `ACCOUNT_INACTIVE`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: NO_ROLE, message: 'No role is assigned to this account.', details: [] } }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /auth/dev-login:
+    post:
+      tags: [Auth, Dev]
+      summary: Dev-only sign-in as a seeded user
+      description: |
+        Exists only when `DEV_LOGIN_ENABLED=true` AND `NODE_ENV` is not `production`. In every other case the
+        route is not registered and answers `404 NOT_FOUND`. It defaults to disabled (`DEV_LOGIN_ENABLED=false`).
+      operationId: devLogin
+      security: []
+      x-roles: [PUBLIC]
+      x-phase: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+            example: { email: abebe.bekele@aau.edu.et }
+      responses:
+        '200':
+          description: Signed in
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionUser' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: End the session
+      operationId: logout
+      x-roles: [ANY_AUTHENTICATED]
+      x-phase: 2
+      responses:
+        '204': { description: Session cookie cleared }
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: The signed-in user, assignments and home page
+      description: Used by the route guards and the app shell. Also reports when the session will expire.
+      operationId: getMe
+      x-roles: [ANY_AUTHENTICATED]
+      x-phase: 2
+      responses:
+        '200':
+          description: Current session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionUser' }
+              example:
+                userId: 101
+                fullName: Abebe Bekele Tadesse
+                email: abebe.bekele@aau.edu.et
+                language: en
+                photoUrl: null
+                primaryRoleCode: ROLE_STUDENT
+                homePath: /student
+                headerChip: College of Natural and Computational Sciences · Student
+                assignments:
+                  - { assignmentId: 301, roleCode: ROLE_STUDENT, roleTitle: Student, scopeType: COLLEGE, collegeId: 1, collegeCode: CNCS, officeId: null, officeTitle: null, validFrom: '2026-09-01', validUntil: null, status: ACTIVE }
+                college: { collegeId: 1, code: CNCS, name: College of Natural and Computational Sciences, campus: Arat Kilo }
+                office: null
+                student: { studentNumber: UGR/1234/14, level: UNDERGRADUATE, modality: REGULAR, isForeign: false }
+                unreadNotifications: 3
+                sessionExpiresAt: '2026-12-10T09:30:00.000Z'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ===================================================================== ME
+  /me/profile:
+    get:
+      tags: [Me]
+      summary: My profile (locked university record and editable settings)
+      operationId: getMyProfile
+      x-roles: [ANY_AUTHENTICATED]
+      x-phase: 2
+      responses:
+        '200':
+          description: Profile
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Profile' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    patch:
+      tags: [Me]
+      summary: Update my editable settings
+      description: Only phone, language, notification channels and digest can change. Everything else is locked.
+      operationId: updateMyProfile
+      x-roles: [ANY_AUTHENTICATED]
+      x-phase: 2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProfileUpdate' }
+            example: { phone: '+251 91 123 4567', language: en, notifyInApp: true, notifyEmail: true, digestMode: NONE }
+      responses:
+        '200':
+          description: Updated profile
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Profile' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /me/photo:
+    post:
+      tags: [Me]
+      summary: Upload my photo (staff only)
+      description: Students never upload a photo; theirs comes from the student import (optional). JPG or PNG, limit from settings.
+      operationId: uploadMyPhoto
+      x-roles: [OFFICE_ROLES, ROLE_COLLEGE_ADMIN, ROLE_SYSTEM_ADMIN]
+      x-phase: 6
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        '200':
+          description: Photo stored
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  photoUrl: { type: string }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMedia' }
+
+  # ===================================================================== NOTIFICATIONS
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: My in-app notifications
+      operationId: listNotifications
+      x-roles: [ANY_AUTHENTICATED]
+      x-phase: 6
+      parameters:
+        - { name: unreadOnly, in: query, schema: { type: boolean, default: false } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses:
+        '200':
+          description: Notifications, newest first (channel IN_APP only)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/PageInfo' }
+                  - type: object
+                    required: [items, unreadCount]
+                    properties:
+                      unreadCount: { type: integer }
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Notification' }
+              example:
+                page: 1
+                pageSize: 20
+                total: 4
+                unreadCount: 3
+                items:
+                  - { notificationId: 9001, type: NEW_TASK, title: 'Library task assigned to your request', body: null, linkPath: /student/requests/501, readAt: null, createdAt: '2026-12-10T07:58:00.000Z' }
+  /notifications/read-all:
+    post:
+      tags: [Notifications]
+      summary: Mark all my notifications read
+      operationId: markAllNotificationsRead
+      x-roles: [ANY_AUTHENTICATED]
+      x-phase: 6
+      responses:
+        '204': { description: Done }
+  /notifications/{notificationId}/read:
+    post:
+      tags: [Notifications]
+      summary: Mark one notification read
+      operationId: markNotificationRead
+      x-roles: [ANY_AUTHENTICATED]
+      x-phase: 6
+      parameters:
+        - { name: notificationId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '204': { description: Done }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ===================================================================== ANNOUNCEMENTS (read)
+  /announcements:
+    get:
+      tags: [Announcements]
+      summary: Announcements visible to me
+      description: |
+        Published announcements whose audience includes my kind of user (students or staff) and whose scope is
+        UNIVERSITY or my own college. Pinned first, then newest. Text falls back to English.
+      operationId: listAnnouncements
+      x-roles: [ANY_AUTHENTICATED]
+      x-phase: 6
+      parameters:
+        - { name: scope, in: query, schema: { type: string, enum: [ALL, UNIVERSITY, COLLEGE], default: ALL } }
+        - { name: category, in: query, schema: { type: string, enum: [NOTICE, DEADLINE] } }
+        - { name: unreadOnly, in: query, schema: { type: boolean, default: false } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses:
+        '200':
+          description: Announcements
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/PageInfo' }
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/AnnouncementItem' }
+  /announcements/{announcementId}/read:
+    post:
+      tags: [Announcements]
+      summary: Mark an announcement read
+      operationId: markAnnouncementRead
+      x-roles: [ANY_AUTHENTICATED]
+      x-phase: 6
+      parameters:
+        - { name: announcementId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '204': { description: Done }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ===================================================================== LOOKUPS
+  /lookups/office-types:
+    get:
+      tags: [Lookups]
+      summary: Office types and their default roles
+      operationId: listOfficeTypes
+      x-roles: [ROLE_COLLEGE_ADMIN, ROLE_SYSTEM_ADMIN]
+      x-phase: 4
+      responses:
+        '200':
+          description: Office types
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/OfficeTypeItem' }
+  /lookups/roles:
+    get:
+      tags: [Lookups]
+      summary: Assignable roles (pilot roles only, never combined rules shown here)
+      operationId: listRoles
+      x-roles: [ROLE_COLLEGE_ADMIN, ROLE_SYSTEM_ADMIN]
+      x-phase: 4
+      responses:
+        '200':
+          description: Roles
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [roleCode, title, isApproving]
+                  properties:
+                    roleCode: { $ref: '#/components/schemas/RoleCode' }
+                    title: { type: string }
+                    isApproving: { type: boolean }
+  /lookups/colleges:
+    get:
+      tags: [Lookups]
+      summary: Active colleges (id, code, name, campus)
+      operationId: listCollegeLookup
+      x-roles: [ROLE_SYSTEM_ADMIN, ROLE_COLLEGE_ADMIN]
+      x-phase: 4
+      responses:
+        '200':
+          description: Colleges (College Admin receives only the own college)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/CollegeRef' }
+  /lookups/return-options:
+    get:
+      tags: [Lookups]
+      summary: Return reason categories and correct-items for a task (configuration, never hard-coded)
+      operationId: getReturnOptions
+      x-roles: [OFFICE_ROLES]
+      x-phase: 6
+      parameters:
+        - { name: taskId, in: query, required: true, schema: { type: integer } }
+      responses:
+        '200':
+          description: Options valid for the task's form type and office type
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reasonCategories, correctItems]
+                properties:
+                  reasonCategories:
+                    type: array
+                    items: { $ref: '#/components/schemas/ReasonCategory' }
+                  correctItems:
+                    type: array
+                    items: { $ref: '#/components/schemas/CorrectItem' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ===================================================================== STUDENT: FORM CATALOG
+  /forms:
+    get:
+      tags: [Student]
+      summary: Clearance forms I can start (active types) with the suggested one marked
+      description: |
+        The suggestion comes from the student's record (level and modality) and `form_type.suggest_*` (BR-021).
+        The student may switch to any active type; the UI warns when the choice differs from the record.
+        Types for which the student already has an open request or draft carry `openRequestId` (BR: one open per type).
+      operationId: listForms
+      x-roles: [ROLE_STUDENT]
+      x-phase: 4
+      responses:
+        '200':
+          description: Forms
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/FormSummary' }
+              example:
+                - { typeCode: UNDERGRADUATE, refCode: UG, name: Undergraduate Clearance / Withdrawal, officialFormNo: FORM CWR/01/2015, formNoStatus: CONFIRMED, formNoLabel: FORM CWR/01/2015, officeCount: 4, purpose: Confirms that an undergraduate student leaving the university has no outstanding obligation at each office., deadlineText: Return within 2 weeks after your last class attendance., recordNote: Kept by your college, suggested: true, openRequestId: null }
+                - { typeCode: LOST_ID, refCode: LI, name: Replacement of Lost Student ID Card, officialFormNo: null, formNoStatus: NONE, formNoLabel: No printed form number, officeCount: 5, purpose: Authorizes replacement of a lost ID card. Two separate payments are tracked., deadlineText: null, recordNote: Stays with the college, suggested: false, openRequestId: null }
+  /forms/suggest:
+    get:
+      tags: [Student]
+      summary: Suggested form for a level and modality
+      operationId: suggestForm
+      x-roles: [ROLE_STUDENT]
+      x-phase: 4
+      parameters:
+        - { name: level, in: query, required: true, schema: { $ref: '#/components/schemas/Level' } }
+        - { name: modality, in: query, required: true, schema: { $ref: '#/components/schemas/Modality' } }
+      responses:
+        '200':
+          description: Suggestion
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [typeCode, reason]
+                properties:
+                  typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+                  reason: { type: string, example: Undergraduate level · Regular modality }
+  /forms/{typeCode}:
+    get:
+      tags: [Student]
+      summary: Form definition for me (fields, documents, payments, my resolved route)
+      description: |
+        Everything the student screens render for one type: the field list (Part I, Part II), record values that
+        are shown locked (`source = RECORD`), document requirements, payments, and the route resolved for this
+        student. Conditional steps that do not apply to the student come back with `applies = false` and state
+        `NOT_APPLICABLE` (DC-07). Offices are resolved by college, department and campus (Kennedy rule: DC-13).
+      operationId: getFormDefinition
+      x-roles: [ROLE_STUDENT]
+      x-phase: 4
+      parameters:
+        - { $ref: '#/components/parameters/TypeCode' }
+      responses:
+        '200':
+          description: Definition
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FormDefinition' }
+              example:
+                form: { typeCode: UNDERGRADUATE, refCode: UG, name: Undergraduate Clearance / Withdrawal, officialFormNo: FORM CWR/01/2015, formNoStatus: CONFIRMED, formNoLabel: FORM CWR/01/2015, officeCount: 4, purpose: Confirms that an undergraduate student leaving the university has no outstanding obligation at each office., deadlineText: Return within 2 weeks after your last class attendance., recordNote: Kept by your college, suggested: true, openRequestId: null }
+                student: { userId: 101, studentNumber: UGR/1234/14, fullName: Abebe Bekele Tadesse, email: abebe.bekele@aau.edu.et, college: { collegeId: 1, code: CNCS, name: College of Natural and Computational Sciences, campus: Arat Kilo }, program: Information Science, department: Information Science, modality: REGULAR, level: UNDERGRADUATE, isForeign: false, yearClass: 4, semester: 2, graduationDate: null, photoUrl: null }
+                fields:
+                  - { fieldKey: full_name, section: PART_I, sortOrder: 1, label: Full name, inputType: TEXT, source: RECORD, recordAttribute: full_name, options: null, isRequired: true, requiredWhen: null, maxLength: null, showInReview: true, help: null }
+                  - { fieldKey: last_class_date, section: PART_I, sortOrder: 6, label: Last date class attended, inputType: DATE, source: INPUT, recordAttribute: null, options: null, isRequired: true, requiredWhen: null, maxLength: null, showInReview: true, help: null }
+                  - { fieldKey: withdrawal_reason, section: PART_I, sortOrder: 7, label: Reason for withdrawal, inputType: SELECT, source: INPUT, recordAttribute: null, options: [ { value: EMPLOYMENT, label: Employment opportunity }, { value: OTHER, label: Other } ], isRequired: true, requiredWhen: null, maxLength: null, showInReview: true, help: null }
+                documents:
+                  - { requirementKey: last_class_proof, label: Last-class attendance proof, isRequired: false }
+                payments: []
+                route:
+                  - { sequenceNo: 1, officeTitle: Department Office · Information Science, roleTitle: Department Officer, applies: true, conditionLabel: null, state: NOT_STARTED, taskId: null, decidedAt: null, isCrossCollege: false }
+                  - { sequenceNo: 2, officeTitle: Student Services, roleTitle: Dean of Student, applies: true, conditionLabel: null, state: NOT_STARTED, taskId: null, decidedAt: null, isCrossCollege: false }
+                  - { sequenceNo: 3, officeTitle: College Library Office, roleTitle: Library Officer, applies: true, conditionLabel: null, state: NOT_STARTED, taskId: null, decidedAt: null, isCrossCollege: false }
+                  - { sequenceNo: 4, officeTitle: Financial Services, roleTitle: Finance Officer, applies: false, conditionLabel: Foreign students only, state: NOT_APPLICABLE, taskId: null, decidedAt: null, isCrossCollege: false }
+                  - { sequenceNo: 5, officeTitle: Registrar Office, roleTitle: Registrar Officer, applies: true, conditionLabel: null, state: NOT_STARTED, taskId: null, decidedAt: null, isCrossCollege: false }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ===================================================================== STUDENT: DASHBOARD AND REQUESTS
+  /student/dashboard:
+    get:
+      tags: [Student]
+      summary: Student dashboard
+      description: |
+        "Active requests" counts requests in `IN_REVIEW` or `RETURNED` (DC-25). "Approved offices" counts only
+        stages that apply (skipped ones are excluded: 2 / 4, never 2 / 5).
+      operationId: getStudentDashboard
+      x-roles: [ROLE_STUDENT]
+      x-phase: 5
+      responses:
+        '200':
+          description: Dashboard
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StudentDashboard' }
+  /requests:
+    get:
+      tags: [Student]
+      summary: My requests (status tracking list)
+      operationId: listMyRequests
+      x-roles: [ROLE_STUDENT]
+      x-phase: 5
+      parameters:
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/RequestStatus' } }
+        - { name: typeCode, in: query, schema: { $ref: '#/components/schemas/FormTypeCode' } }
+        - { $ref: '#/components/parameters/Q' }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses:
+        '200':
+          description: My requests including drafts (reference null for drafts), newest update first
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/PageInfo' }
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/RequestSummary' }
+    post:
+      tags: [Student]
+      summary: Start a request (creates the DRAFT)
+      description: |
+        Creates a draft pinned to the workflow version in force. Returns `409 OPEN_REQUEST_EXISTS` (with the
+        existing `requestId` in `details`) when the student already has a DRAFT, IN_REVIEW or RETURNED request of
+        this type. Record-sourced fields are prefilled from the student record.
+      operationId: createRequest
+      x-roles: [ROLE_STUDENT]
+      x-phase: 5
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [typeCode]
+              properties:
+                typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+            example: { typeCode: UNDERGRADUATE }
+      responses:
+        '201':
+          description: Draft created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RequestDetail' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /requests/{requestId}:
+    get:
+      tags: [Student]
+      summary: One of my requests (progress, details, documents, history)
+      operationId: getMyRequest
+      x-roles: [ROLE_STUDENT]
+      x-phase: 5
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      responses:
+        '200':
+          description: Request detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RequestDetail' }
+              example:
+                requestId: 501
+                referenceNo: 2026-UG-000124
+                typeCode: UNDERGRADUATE
+                formName: Undergraduate Clearance / Withdrawal
+                officialFormNo: FORM CWR/01/2015
+                formNoLabel: FORM CWR/01/2015
+                status: IN_REVIEW
+                submittedAt: '2026-12-06T09:12:00.000Z'
+                updatedAt: '2026-12-09T14:20:00.000Z'
+                returnLimitDate: '2026-12-24'
+                fieldData: { last_class_date: '2026-12-10', withdrawal_reason: EMPLOYMENT, withdrawal_note: null }
+                fields: []
+                documents: []
+                payments: []
+                route:
+                  - { sequenceNo: 1, officeTitle: Department Office · Information Science, roleTitle: Department Officer, applies: true, conditionLabel: null, state: APPROVED, taskId: 7001, decidedAt: '2026-12-08T10:05:00.000Z', isCrossCollege: false }
+                  - { sequenceNo: 2, officeTitle: Student Services, roleTitle: Dean of Student, applies: true, conditionLabel: null, state: APPROVED, taskId: 7002, decidedAt: '2026-12-09T08:30:00.000Z', isCrossCollege: false }
+                  - { sequenceNo: 3, officeTitle: College Library Office, roleTitle: Library Officer, applies: true, conditionLabel: null, state: PENDING, taskId: 7003, decidedAt: null, isCrossCollege: false }
+                  - { sequenceNo: 4, officeTitle: Financial Services, roleTitle: Finance Officer, applies: false, conditionLabel: Foreign students only, state: NOT_APPLICABLE, taskId: 7004, decidedAt: null, isCrossCollege: false }
+                  - { sequenceNo: 5, officeTitle: Registrar Office, roleTitle: Registrar Officer, applies: true, conditionLabel: null, state: NOT_STARTED, taskId: 7005, decidedAt: null, isCrossCollege: false }
+                nextStep: College Library Office is checking your borrowed books. Nothing is required from you.
+                returnInfo: null
+                completion: { available: false, documentId: null }
+                actions: { canEdit: false, canSubmit: false, canDiscard: false, canCancel: false, canResubmit: false, openPayment: null }
+                history:
+                  - { historyId: 1, eventType: SUBMITTED, officeTitle: null, actorName: Abebe Bekele Tadesse, detail: null, createdAt: '2026-12-06T09:12:00.000Z' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Student]
+      summary: Discard a draft
+      description: |
+        Deletes a `DRAFT` and its uploads (a draft has no reference number and no history). Any other status
+        answers `409 REQUEST_NOT_EDITABLE`; use `/cancel` for a submitted request.
+      operationId: discardDraft
+      x-roles: [ROLE_STUDENT]
+      x-phase: 5
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      responses:
+        '204': { description: Draft discarded }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /requests/{requestId}/draft:
+    put:
+      tags: [Student]
+      summary: Save the draft (partial data allowed)
+      description: |
+        Replaces the working draft values (`request_version` 0). Unknown keys are rejected, `source = RECORD`
+        keys are ignored (the server fills them from the record). Required checks run only at submit. Allowed
+        while the request is `DRAFT`.
+      operationId: saveDraft
+      x-roles: [ROLE_STUDENT]
+      x-phase: 5
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fieldData]
+              properties:
+                fieldData:
+                  type: object
+                  additionalProperties: true
+            example: { fieldData: { last_class_date: '2026-12-10', withdrawal_reason: EMPLOYMENT } }
+      responses:
+        '200':
+          description: Saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RequestDetail' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /requests/{requestId}/documents:
+    post:
+      tags: [Student]
+      summary: Upload a supporting document
+      description: |
+        Allowed while the request is `DRAFT`, or `RETURNED` when the return listed the document as a correct-item.
+        Type and size come from settings (`upload.allowed_mime`, `upload.max_mb`). Replacing a file keeps the old
+        version in the evidence history (`replaces_file_id`).
+      operationId: uploadRequestDocument
+      x-roles: [ROLE_STUDENT]
+      x-phase: 5
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [requirementKey, file]
+              properties:
+                requirementKey: { type: string, example: last_class_proof }
+                file: { type: string, format: binary }
+      responses:
+        '201':
+          description: Stored
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileInfo' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMedia' }
+  /requests/{requestId}/documents/{fileId}:
+    delete:
+      tags: [Student]
+      summary: Remove an uploaded document
+      description: Only in `DRAFT`, or in `RETURNED` for a document listed as a correct-item. The row is kept as history when the request was submitted.
+      operationId: removeRequestDocument
+      x-roles: [ROLE_STUDENT]
+      x-phase: 5
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+        - { $ref: '#/components/parameters/FileId' }
+      responses:
+        '204': { description: Removed }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /requests/{requestId}/submit:
+    post:
+      tags: [Student]
+      summary: Submit the request
+      description: |
+        Runs all validation (required fields, `requiredWhen`, required documents, required AT_SUBMISSION payment
+        evidence, declaration accepted, return limit not passed). On success, in one transaction: assigns the
+        reference number (`YYYY-TT-NNNNNN`), freezes version 1, resolves the office of every stage, creates one
+        task per stage (`SKIPPED` for stages whose condition is false, `PENDING` for the first applicable stage,
+        `WAITING` for the rest), sets `IN_REVIEW`, writes history and audit, and notifies the first office and
+        the student. Returns `422 VALIDATION_FAILED` with a `details` entry per failing field.
+      operationId: submitRequest
+      x-roles: [ROLE_STUDENT]
+      x-phase: 5
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [declaration]
+              properties:
+                declaration: { type: boolean, enum: [true] }
+            example: { declaration: true }
+      responses:
+        '200':
+          description: Submitted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requestId, referenceNo, status, firstOfficeTitle]
+                properties:
+                  requestId: { type: integer }
+                  referenceNo: { type: string }
+                  status: { $ref: '#/components/schemas/RequestStatus' }
+                  firstOfficeTitle: { type: string }
+              example: { requestId: 501, referenceNo: 2026-UG-000124, status: IN_REVIEW, firstOfficeTitle: Department Office · Information Science }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /requests/{requestId}/cancel:
+    post:
+      tags: [Student]
+      summary: Cancel a submitted request
+      description: |
+        Allowed only while `IN_REVIEW` and no task has been decided yet (no `approval_decision` row). Sets
+        `CANCELLED`, cancels open tasks, notifies the pending office, writes history and audit. Later answers
+        `409 CANCEL_NOT_ALLOWED`. A draft is discarded with `DELETE /requests/{requestId}`.
+      operationId: cancelRequest
+      x-roles: [ROLE_STUDENT]
+      x-phase: 5
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string, maxLength: 500 }
+      responses:
+        '200':
+          description: Cancelled
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RequestDetail' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /requests/{requestId}/resubmit:
+    post:
+      tags: [Student]
+      summary: Correct and resubmit a returned request
+      description: |
+        Allowed while `RETURNED`. Only the items the office ticked (`returnInfo.correctItems`) may change; other
+        fields in `fieldData` are rejected. Creates a new immutable version, sets the returned task to `PENDING`
+        with `round_no + 1` (displayed "Resubmitted"), sets `IN_REVIEW`. The request goes back to the SAME office
+        (BR-032).
+      operationId: resubmitRequest
+      x-roles: [ROLE_STUDENT]
+      x-phase: 5
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [explanation]
+              properties:
+                explanation: { type: string, maxLength: 500 }
+                fieldData: { type: object, additionalProperties: true }
+            example: { explanation: Key returned on 10 Nov., fieldData: {} }
+      responses:
+        '200':
+          description: Resubmitted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RequestDetail' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /requests/{requestId}/history:
+    get:
+      tags: [Student]
+      summary: Timeline of my request (History tab)
+      operationId: getMyRequestHistory
+      x-roles: [ROLE_STUDENT]
+      x-phase: 5
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      responses:
+        '200':
+          description: Events, oldest first. Office notes are never included (BR-030).
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/HistoryEvent' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /requests/{requestId}/completion:
+    get:
+      tags: [Student, College]
+      summary: Completion Record of a completed request
+      description: |
+        Student (own request), College Administrator and Registrar Officer (own college). `404` until the
+        request is `COMPLETED`. `pdfUrl` is `/requests/{requestId}/completion/pdf`; `verifyUrl` is the public page.
+      operationId: getCompletion
+      x-roles: [ROLE_STUDENT, ROLE_COLLEGE_ADMIN, ROLE_REGISTRAR_OFFICER]
+      x-phase: 6
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      responses:
+        '200':
+          description: Completion Record data (also drives the PDF preview)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CompletionRecord' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /requests/{requestId}/completion/pdf:
+    get:
+      tags: [Student, College]
+      summary: Download the Completion Record PDF
+      operationId: downloadCompletionPdf
+      x-roles: [ROLE_STUDENT, ROLE_COLLEGE_ADMIN, ROLE_REGISTRAR_OFFICER]
+      x-phase: 6
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      responses:
+        '200':
+          description: The stored PDF; the response header `X-Content-Hash` carries the SHA-256
+          headers:
+            X-Content-Hash: { schema: { type: string } }
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /requests/{requestId}/payments:
+    get:
+      tags: [Student]
+      summary: Payments of my request (Lost ID) with instructions
+      description: |
+        Returns the payment rows and what the student must do. Amount, recipient, account and instructions come
+        from configuration (`lost_id.*`, college value first, then platform), never from code (DC-05).
+        `WOREDA_POLICE` evidence is entered in the draft and checked by Campus Police; `ID_REPLACEMENT` opens
+        (`AWAITING_EVIDENCE`) when the Registrar task becomes `PENDING`.
+      operationId: getMyPayments
+      x-roles: [ROLE_STUDENT]
+      x-phase: 7
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      responses:
+        '200':
+          description: Payments
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/PaymentView' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /requests/{requestId}/payments/{paymentCode}/evidence:
+    put:
+      tags: [Student]
+      summary: Enter or replace payment evidence
+      description: |
+        Multipart: the text fields named in `payment_type.evidence_fields` plus `file` (JPG, PNG or PDF).
+        `WOREDA_POLICE` (receiptNo, receiptDate, station, amountEntered, file): allowed in `DRAFT` (stays
+        `AWAITING_EVIDENCE` until submit, then `SUBMITTED`) and when `RETURNED` (re-upload: payment `SUBMITTED`,
+        returned task `PENDING`, request `IN_REVIEW`).
+        `ID_REPLACEMENT` (transactionId, paymentDate, amountEntered, file): allowed when `AWAITING_EVIDENCE` or
+        `RETURNED`; moves to `SUBMITTED` and notifies the Registrar Office. The old file stays in the evidence
+        history. `409 PAYMENT_NOT_READY` when the payment is not open for evidence.
+      operationId: submitPaymentEvidence
+      x-roles: [ROLE_STUDENT]
+      x-phase: 7
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+        - { $ref: '#/components/parameters/PaymentCode' }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                receiptNo: { type: string, example: '05-114-2208' }
+                receiptDate: { type: string, format: date }
+                station: { type: string, example: Woreda 05, Arada }
+                transactionId: { type: string, example: FT26341K2W8P }
+                paymentDate: { type: string, format: date }
+                amountEntered: { type: number, example: 300 }
+                file: { type: string, format: binary }
+      responses:
+        '200':
+          description: Evidence stored
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaymentView' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMedia' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /requests/{requestId}/gate:
+    get:
+      tags: [Student]
+      summary: Gate display (Lost ID only)
+      description: |
+        The phone-sized page the student shows to a gate guard (guards have no account: BR-005). Read-only. It
+        changes no status. Overall status is the request status (`IN_REVIEW` until the Registrar approves: DC-21).
+      operationId: getGateView
+      x-roles: [ROLE_STUDENT]
+      x-phase: 7
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      responses:
+        '200':
+          description: Gate view
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GateView' }
+              example:
+                student: { fullName: Natnael Girma Dessie, studentNumber: UGR/0774/14, collegeCode: CNCS, yearLabel: Year IV, photoUrl: null }
+                referenceNo: 2026-LI-000044
+                status: IN_REVIEW
+                route:
+                  - { sequenceNo: 1, officeTitle: Student Services, state: APPROVED }
+                  - { sequenceNo: 2, officeTitle: Kennedy Library, state: APPROVED }
+                  - { sequenceNo: 3, officeTitle: Student Business Affairs, state: APPROVED }
+                  - { sequenceNo: 4, officeTitle: Campus Police, state: APPROVED }
+                  - { sequenceNo: 5, officeTitle: Registrar Office, state: PENDING }
+                policeReceipt: { receiptNo: '05-114-2208', receiptDate: '2026-12-03' }
+                notice: Gate inspection changes no status. The guard checks this screen and the paper receipt.
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ===================================================================== FILES AND PUBLIC
+  /files/{fileId}:
+    get:
+      tags: [Files]
+      summary: Download or view an uploaded file
+      description: |
+        Allowed for the student who owns the request, and for an office officer whose office has a task on the
+        request that is not `WAITING`. Opening a police receipt or payment receipt by an officer writes a
+        `record_view_log` row (FR-113). Anyone else: `404`.
+      operationId: getFile
+      x-roles: [ROLE_STUDENT, OFFICE_ROLES]
+      x-phase: 5
+      parameters:
+        - { $ref: '#/components/parameters/FileId' }
+      responses:
+        '200':
+          description: File bytes with the stored MIME type
+          content:
+            image/jpeg: { schema: { type: string, format: binary } }
+            image/png: { schema: { type: string, format: binary } }
+            application/pdf: { schema: { type: string, format: binary } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /public/verify/{qrToken}:
+    get:
+      tags: [Public]
+      summary: Verify a Completion Record (public, no sign-in)
+      description: |
+        Opened from the QR code on the PDF (UC-25). Recomputes the SHA-256 of the stored PDF and compares it with
+        `pdf_hash`. Returns only what is printed on the record: reference, form, student name, completion date and
+        approval marks. No student number, phone, photo or note. Rate limit 30 requests per minute per IP.
+        An unknown token answers `404` with `valid: false` (no detail).
+      operationId: verifyRecord
+      security: []
+      x-roles: [PUBLIC]
+      x-phase: 6
+      parameters:
+        - { name: qrToken, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Verification result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerifyResult' }
+              example:
+                valid: true
+                integrity: HASH_OK
+                referenceNo: 2026-UG-000124
+                formName: Undergraduate Clearance / Withdrawal
+                formNoLabel: FORM CWR/01/2015
+                studentName: Abebe Bekele Tadesse
+                completedAt: '2026-12-10T12:40:00.000Z'
+                approvals:
+                  - { officeTitle: Department Office · Information Science, approverName: Meron Alemu, decidedAt: '2026-12-08T10:05:00.000Z' }
+                  - { officeTitle: Student Services, approverName: Abel Tesfaye, decidedAt: '2026-12-09T08:30:00.000Z' }
+                  - { officeTitle: College Library Office, approverName: Yared Tilahun, decidedAt: '2026-12-10T09:10:00.000Z' }
+                  - { officeTitle: Registrar Office, approverName: Hiwot Worku, decidedAt: '2026-12-10T12:40:00.000Z' }
+        '404':
+          description: Unknown token
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  valid: { type: boolean, enum: [false] }
+        '429': { $ref: '#/components/responses/TooManyRequests' }

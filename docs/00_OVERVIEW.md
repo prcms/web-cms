@@ -42,7 +42,7 @@ Sign-in is Google only. The API verifies the Google ID token and the `@aau.edu.e
 |---|---|
 | Request status | `DRAFT`, `IN_REVIEW`, `RETURNED`, `COMPLETED`, `CANCELLED` |
 | Task status (stored) | `WAITING`, `PENDING`, `APPROVED`, `RETURNED`, `SKIPPED`, `CANCELLED`. "Overdue" and "Resubmitted" are display states derived from `overdue_at` and `round_no`; they are never stored. |
-| Payment codes | `WOREDA_POLICE`, `ID_REPLACEMENT`; verification result `VERIFIED`, `RETURNED` |
+| Payment codes | `WOREDA_POLICE`, `ID_REPLACEMENT`; payment status `AWAITING_EVIDENCE`, `SUBMITTED`, `VERIFIED`, `RETURNED`; verification result `VERIFIED`, `RETURNED` |
 | Scope types | `GLOBAL`, `COLLEGE`, `OFFICE`, `CROSS_COLLEGE` (designated cross-college office; only Kennedy Library in the pilot) |
 | College record state | `NEW`, `FILED` (pilot); `READY_FOR_TRANSFER`, `TRANSFER_PENDING`, `TRANSFERRED` (post-pilot) |
 | Role ids | `ROLE_STUDENT`, `ROLE_DEPARTMENT_OFFICER`, `ROLE_FACULTY_ADVISOR`, `ROLE_ASSOCIATE_DEAN`, `ROLE_LIBRARY_OFFICER` (college library and Kennedy Library), `ROLE_STUDENT_SERVICES_OFFICER`, `ROLE_STUDENT_BUSINESS_AFFAIRS_OFFICER`, `ROLE_FINANCE_OFFICER` (Financial Services and Financial Information Center), `ROLE_BOOKSTORE_OFFICER`, `ROLE_PROPERTY_OFFICER`, `ROLE_CAMPUS_POLICE_OFFICER`, `ROLE_REGISTRAR_OFFICER`, `ROLE_COLLEGE_ADMIN`, `ROLE_SYSTEM_ADMIN`; post-pilot: `ROLE_KENNEDY_LIBRARY_ADMIN`, `ROLE_CENTRAL_RECORDS` |
@@ -116,7 +116,7 @@ docs/
 ## 6. Glossary
 
 - **Workflow:** a versioned definition of a type's ordered stages. Requests keep the version they started with.
-- **Stage:** one step of a workflow (office, responsible role, condition, scope rule, mandatory flag, checklist, visible fields).
+- **Stage:** one step of a workflow (office type, responsible role, condition, mandatory flag, checklist, visible fields). The concrete office is resolved per request and stored on the task.
 - **Task:** a stage instance for one request (status in section 3; `round_no` increases on each resubmission).
 - **Office:** a unit of a college that approves tasks. The Registrar Office is a per-college office, not the College Administrator. Kennedy Library is the only cross-college office.
 - **6 Kilo:** a college campus value. Colleges on this campus use Kennedy Library for the Undergraduate and Evening library step; other colleges use their own College Library Office.
@@ -126,4 +126,4 @@ docs/
 
 ## 7. Open items (full list in PROGRESS.md)
 
-Verify the 6 Kilo campus list with the registrar (seed: CSS and Law); Evening form number CWR/14/07, and the missing Graduate and Lost ID form numbers (to confirm); Lost ID fee, police fee (about 300 ETB) and bank account (to confirm; seed samples only); handover period of 14 days (to confirm; handover is post-pilot); BR-013 wording contradicts itself (assumed custodian: the 6 Kilo College Administrator); substitute practice (FR-035, post-pilot); official AAU logo file (the seal is a redraw); confirm that the university enforces Google 2-step verification; items of Table 2.10 of the proposal.
+Verify the campus list with the registrar (seed: CSS and Law are on 6 Kilo); Evening form number CWR/14/07, and the missing Graduate and Lost ID form numbers (to confirm); Lost ID fee, police fee (about 300 ETB) and bank account (to confirm; seed samples only); handover period of 14 days (to confirm; handover is post-pilot); BR-013 wording contradicts itself (assumed custodian: the 6 Kilo College Administrator); substitute practice (FR-035, post-pilot); official AAU logo file (the seal is a redraw); confirm that the university enforces Google 2-step verification; items of Table 2.10 of the proposal.
