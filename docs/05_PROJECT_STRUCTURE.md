@@ -67,6 +67,7 @@ backend/
       college/                      /college/* [P9]
       manage-announcements/         /manage/announcements* [P9]
       admin/                        /admin/* [P10]
+      ai/                           /admin/knowledge-documents*, /admin/ai-usage [P10]; /ai/* [P11]
       dev/                          /dev/jobs/run, registered only in development (section 4.3) [P11]
     engine/                         the generic workflow engine; no Express, no req/res
       index.js                      public API: createDraft, submit, approve, returnTask, resubmit, cancel [P4]
@@ -95,11 +96,14 @@ backend/
       pdfService.js                 builds the Completion Record PDF and hash [P6]
       qrService.js                  makes the QR image for the verify URL [P6]
       importService.js              parses and validates CSV imports, commits valid rows [P10]
+      geminiService.js              @google/genai Interactions API + File Search adapter; retry/backoff on 429/503; never touches MySQL [P10, P11]
     jobs/                           scheduled work
       scheduler.js                  every SCHEDULER_INTERVAL_SECONDS runs the jobs below [P11]
       reminderJob.js                sends reminders, marks tasks overdue, notifies College Admin [P11]
       emailRetryJob.js              retries failed emails up to the configured limit [P11]
       announcementJob.js            publishes scheduled announcements [P11]
+      aiIndexingJob.js              polls Gemini File Search indexing operations and updates indexing_status [P10]
+      chatRetentionJob.js           purges chat conversations/messages older than chatbot.retention_days [P11]
     seed/                           demo data (one scenario, relative dates)
       run.js                        npm run seed entry point; wipes demo data and reloads [P1]
       scenario.js                   the single demo scenario of 08, dates computed from the run date [P1]
@@ -138,6 +142,7 @@ backend/
 | csv-parse | CSV import |
 | pdfkit, qrcode | Completion Record PDF and QR |
 | nodemailer | SMTP adapter |
+| @google/genai | Gemini Interactions API and File Search (backend only; AI Clearance Assistant, P10/P11) |
 | vitest, supertest | tests |
 | eslint, prettier | lint and format |
 
@@ -189,13 +194,13 @@ frontend/
       am.json, om.json              empty objects in the pilot (post-pilot translation) [P3]
     features/                       one folder per role area; pages and feature components
       student/                      dashboard, start and wizard, status, detail, correct and resubmit, payment, gate, completed record [P5 to P7]
-        components/                 DynamicForm, FieldRenderer, ReviewSummary, RouteCard, PaymentEvidenceForm, DocumentUploader [P5]
+        components/                 DynamicForm, FieldRenderer, ReviewSummary, RouteCard, PaymentEvidenceForm, DocumentUploader, AiAssistantPanel [P5; AiAssistantPanel P11]
       office/                       dashboard, queue, task review, approve and return dialogs, decision recorded, my decisions [P6]
         registrar/                  registrar queue tabs, review with preceding approvals, completed records [P6]
         campus-police/              police receipt verification, photo viewer, access log [P7]
         kennedy/                    cross-college scope tags and notice (shared task pages with scope variant) [P8]
       college-admin/                dashboard, requests, request detail, overdue, offices, staff, records, settings, audit, announcements [P9]
-      system-admin/                 dashboard, colleges, users and roles, display titles, workflows, settings, import, audit, announcements [P10]
+      system-admin/                 dashboard, colleges, users and roles, display titles, workflows, settings, import, audit, announcements, ai-knowledge [P10]
       public/                       VerifyPage (public QR verification) [P6]
       shared/                       NotificationsPage, AnnouncementsPage, ProfilePage, formatters (date, duration, reference, form number), statusMaps [P5]
     styles/
@@ -260,9 +265,15 @@ SMTP_USER=
 SMTP_PASSWORD=
 
 # ---- files and jobs ----
+STORAGE_DRIVER=local                         # local | database (stored_file_blob)
 STORAGE_DIR=./storage
 SCHEDULER_ENABLED=true
 SCHEDULER_INTERVAL_SECONDS=60
+
+# ---- AI Clearance Assistant (Gemini API, backend only; one key serves model + File Search) ----
+GEMINI_API_KEY=replace-with-gemini-api-key
+GEMINI_MODEL=gemini-3.5-flash-lite
+GEMINI_FILE_SEARCH_STORE=fileSearchStores/replace-with-store-id
 ```
 
 ### 4.2 `backend/.env.production.example`
@@ -372,10 +383,21 @@ Resolution order for a key: a row for the caller's **college** (keys marked C) o
 | `deadline.withdrawal_date` | P | date string | run date + 11 days | dashboard banner text, announcements helper | Platform Settings |
 | `reminder.after_days` | P, O | number | 2 (Financial Services and Financial Information Center: 3) | reminder job | Platform Settings, per office type |
 | `reminder.overdue_after_days` | P, O | number | 3 (Financial types: 5) | reminder job, overdue banner text | Platform Settings, per office type |
-| `lost_id.fee_amount` | P, C | number (ETB) | 300 (sample, to confirm) | Payment 2 instructions, Registrar check | College Settings |
-| `lost_id.payment_account` | P, C | string | `Sample Bank 1000 0000 0000` (sample, to confirm) | Payment 2 instructions | College Settings |
-| `lost_id.payment_instructions_en` | P, C | string | `Pay at any branch and upload the receipt.` | Payment 2 screen | College Settings |
-| `lost_id.police_fee_hint` | P | string | `about 300 ETB, to confirm` | Payment 1 screen note | seed |
+| `lost_id.fee_amount` | P, C | number (ETB) | 200 (digital, configurable; BR-047) | Payment 2 instructions, Registrar check | College Settings |
+| `lost_id.payment_account` | P, C | string | `Sample Bank 1000 0000 0000` (to confirm) | Payment 2 instructions | College Settings |
+| `lost_id.payment_instructions_en` | P, C | string | `Pay at any branch or digitally and upload the receipt and transaction ID.` | Payment 2 screen | College Settings |
+| `lost_id.police_fee_hint` | P | string | `300 ETB (cash, configurable; BR-047)` | Payment 1 screen note | seed |
+| `chatbot.enabled` | P | boolean | true | AI Clearance Assistant toggle | Platform Settings |
+| `chatbot.per_student_per_minute` | P | integer | 3 (to confirm) | AI rate limiting (BR-076) | Platform Settings |
+| `chatbot.per_student_per_day` | P | integer | 30 (to confirm) | AI per-student daily limit (BR-076) | Platform Settings |
+| `chatbot.global_per_minute` | P | integer | 10 (to confirm) | AI global throttle (NFR-012.4) | Platform Settings |
+| `chatbot.global_per_day` | P | integer | 400 (to confirm) | AI global daily cap (NFR-012.4) | Platform Settings |
+| `chatbot.max_message_chars` | P | integer | 1000 | Student question validation | Platform Settings |
+| `chatbot.retention_days` | P | integer | 180 (to confirm) | Conversation retention job (BR-076) | Platform Settings |
+| `chatbot.disclaimer_en` | P | string | Informational notice (BR-072) | AI panel banner | Platform Settings |
+| `knowledge.max_file_mb` | P | integer | 20 | Knowledge doc upload validation | Platform Settings |
+| `knowledge.allowed_mime` | P | string list | pdf, docx, txt, md | Knowledge doc upload validation | Platform Settings |
+| `knowledge.index_retry_limit` | P | integer | 3 | File Search indexing retries | Platform Settings |
 
 Rules: a row for scope C or O never exists for a key not marked C or O; `reminder.overdue_after_days` must be greater than `reminder.after_days` for the same scope (validated on save); changing a setting applies to new records only and writes an audit entry.
 
@@ -390,5 +412,5 @@ Rules: a row for scope C or O never exists for a key not marked C or O; `reminde
 | payments, gate, `/office/.../payment-verification`, student photo, access log | requests, office | student, office/campus-police | 7 |
 | Kennedy scope tags, Evening and Graduate fields | office, forms | office/kennedy, student | 8 |
 | `/college/*`, `/manage/announcements*` | college, manage-announcements | college-admin | 9 |
-| `/admin/*` | admin | system-admin | 10 |
-| `/dev/*`, scheduler | dev, jobs | none | 11 |
+| `/admin/*`, `/admin/knowledge-documents*`, `/admin/ai-usage` | admin, ai | system-admin | 10 |
+| `/ai/*`, `/dev/*`, scheduler | ai, dev, jobs | student (AI panel) | 11 |

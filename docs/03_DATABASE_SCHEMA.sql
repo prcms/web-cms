@@ -217,8 +217,10 @@ CREATE TABLE student_profile (
   department_id    BIGINT UNSIGNED NULL,
   modality         ENUM('REGULAR','EVENING') NOT NULL,
   level            ENUM('UNDERGRADUATE','GRADUATE') NOT NULL,
-  is_foreign       TINYINT(1) NOT NULL DEFAULT 0,
-  year_class       TINYINT UNSIGNED NULL,
+  is_foreign         TINYINT(1) NOT NULL DEFAULT 0,
+  sponsorship_status ENUM('GOVERNMENT_SPONSORED','SELF_SPONSORED','FOREIGN') NOT NULL DEFAULT 'GOVERNMENT_SPONSORED', -- FR-053: admin-set; FOREIGN keeps is_foreign=1
+  academic_status    ENUM('ACTIVE','DROPPED','WITHDRAWN','GRADUATED','LEFT') NOT NULL DEFAULT 'ACTIVE', -- BR-052: College Admin reports, System Admin applies
+  year_class         TINYINT UNSIGNED NULL,
   semester         TINYINT UNSIGNED NULL,
   graduation_date  DATE NULL,
   import_batch_id  BIGINT UNSIGNED NULL,
@@ -672,7 +674,7 @@ CREATE TABLE payment_verification (
 
 CREATE TABLE uploaded_file (
   file_id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  purpose          ENUM('SUPPORTING_DOCUMENT','PAYMENT_EVIDENCE','USER_PHOTO','IMPORT_SOURCE') NOT NULL,
+  purpose          ENUM('SUPPORTING_DOCUMENT','PAYMENT_EVIDENCE','USER_PHOTO','IMPORT_SOURCE','KNOWLEDGE_DOCUMENT') NOT NULL,
   request_id       BIGINT UNSIGNED NULL,
   payment_id       BIGINT UNSIGNED NULL,
   requirement_key  VARCHAR(60) NULL,
@@ -740,12 +742,14 @@ CREATE TABLE record_transfer (
   status             ENUM('SENT','ACKNOWLEDGED','RETURNED') NOT NULL DEFAULT 'SENT',
   sent_at            DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   acknowledged_at    DATETIME(3) NULL,
-  return_reason      VARCHAR(500) NULL,
+  return_reason      VARCHAR(500) NULL,                -- mandatory when status = RETURNED (BR-071)
+  complaint_note     VARCHAR(1000) NULL,               -- complaint field for failures, errors or delays (BR-071)
   PRIMARY KEY (transfer_id),
   UNIQUE KEY uq_transfer_ref (transfer_reference),
   CONSTRAINT fk_rtr_college FOREIGN KEY (from_college_id) REFERENCES college (college_id),
   CONSTRAINT fk_rtr_sender FOREIGN KEY (sender_id) REFERENCES user_account (user_id),
-  CONSTRAINT fk_rtr_recipient FOREIGN KEY (recipient_id) REFERENCES user_account (user_id)
+  CONSTRAINT fk_rtr_recipient FOREIGN KEY (recipient_id) REFERENCES user_account (user_id),
+  CONSTRAINT ck_rtr_return_reason CHECK (status <> 'RETURNED' OR (return_reason IS NOT NULL AND CHAR_LENGTH(TRIM(return_reason)) > 0))
 ) ENGINE=InnoDB;
 
 CREATE TABLE record_transfer_item (
@@ -1203,9 +1207,229 @@ SELECT 'reminder.overdue_after_days', 'OFFICE_TYPE', office_type_id, JSON_OBJECT
 --   calendar.active_year                PLATFORM  {"value":2026}            (SA-16)
 --   calendar.active_semester_label      PLATFORM  {"value":"Semester II"}   (display only; student semester comes from the record)
 --   deadline.withdrawal_date            PLATFORM  {"value":"YYYY-MM-DD"}   (SA-16)
---   lost_id.fee_amount                  PLATFORM or COLLEGE {"value":300}   (to confirm; DC-05)
---   lost_id.payment_account             PLATFORM or COLLEGE {"value":"Bank, account no."}
+--   lost_id.fee_amount                  PLATFORM or COLLEGE {"value":200}   (Registrar ID replacement fee, digital, configurable; BR-047; DC-05)
+--   lost_id.payment_account             PLATFORM or COLLEGE {"value":"Bank, account no."} (to confirm)
 --   lost_id.payment_instructions_en     PLATFORM or COLLEGE {"value":"..."}
---   lost_id.police_fee_hint             PLATFORM {"value":"about 300 ETB, to confirm"}
+--   lost_id.police_fee_hint             PLATFORM {"value":"300 ETB (cash, configurable; BR-047)"}
 --   label.college_admin_title / label.registrar_title: handled by role_title, not here
+
+-- =====================================================================
+-- 14. AI CLEARANCE ASSISTANT AND KNOWLEDGE BASE (FR-126 to FR-135, BR-072 to BR-077)
+--     Mirrors docs/001_chatbot_knowledge_base.sql. No vector/chunk tables
+--     (Gemini File Search owns chunking & retrieval); no student/clearance
+--     data is ever sent to Gemini or uploaded to File Search (BR-074, BR-075).
+-- =====================================================================
+CREATE TABLE stored_file_blob (
+  file_id     BIGINT UNSIGNED NOT NULL,
+  content     LONGBLOB NOT NULL,
+  created_at  DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (file_id),
+  CONSTRAINT fk_sfb_file FOREIGN KEY (file_id) REFERENCES uploaded_file (file_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE knowledge_document (
+  document_id        BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  title              VARCHAR(200) NOT NULL,
+  category           ENUM('POLICY','PROCEDURE','FORM_GUIDE','FAQ','DEPARTMENT_GUIDE','OTHER') NOT NULL,
+  department_label   VARCHAR(120) NULL,
+  description        VARCHAR(500) NULL,
+  language           CHAR(2) NOT NULL DEFAULT 'en',
+  status             ENUM('ACTIVE','ARCHIVED') NOT NULL DEFAULT 'ACTIVE',
+  current_version_id BIGINT UNSIGNED NULL,
+  created_by         BIGINT UNSIGNED NOT NULL,
+  created_at         DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  updated_at         DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  archived_by        BIGINT UNSIGNED NULL,
+  archived_at        DATETIME(3) NULL,
+  active_title_key   VARCHAR(200) GENERATED ALWAYS AS (IF(status = 'ACTIVE', title, NULL)) STORED,
+  PRIMARY KEY (document_id),
+  UNIQUE KEY uq_kd_active_title (active_title_key),
+  KEY ix_kd_status_category (status, category),
+  CONSTRAINT fk_kd_creator  FOREIGN KEY (created_by)  REFERENCES user_account (user_id),
+  CONSTRAINT fk_kd_archiver FOREIGN KEY (archived_by) REFERENCES user_account (user_id),
+  CONSTRAINT ck_kd_language CHECK (language IN ('en','am','om'))
+) ENGINE=InnoDB;
+
+CREATE TABLE knowledge_document_version (
+  version_id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  document_id           BIGINT UNSIGNED NOT NULL,
+  version_no            INT UNSIGNED NOT NULL,
+  original_file_id      BIGINT UNSIGNED NOT NULL,
+  display_name          VARCHAR(200) NOT NULL,
+  mime_type             VARCHAR(100) NOT NULL,
+  size_bytes            INT UNSIGNED NOT NULL,
+  checksum_sha256       CHAR(64) NOT NULL,
+  change_note           VARCHAR(500) NULL,
+  approval_status       ENUM('PENDING','APPROVED','REJECTED') NOT NULL DEFAULT 'PENDING',
+  approval_reference    VARCHAR(200) NULL,
+  approved_by           BIGINT UNSIGNED NULL,
+  approved_at           DATETIME(3) NULL,
+  rejected_reason       VARCHAR(500) NULL,
+  indexing_status       ENUM('UPLOADED','PROCESSING','INDEXED','FAILED','ARCHIVED') NOT NULL DEFAULT 'UPLOADED',
+  gemini_store_name     VARCHAR(200) NULL,
+  gemini_document_name  VARCHAR(300) NULL,
+  gemini_operation_name VARCHAR(300) NULL,
+  indexing_attempts     TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  indexing_error        VARCHAR(500) NULL,
+  indexing_started_at   DATETIME(3) NULL,
+  last_attempt_at       DATETIME(3) NULL,
+  indexed_at            DATETIME(3) NULL,
+  archived_at           DATETIME(3) NULL,
+  created_by            BIGINT UNSIGNED NOT NULL,
+  created_at            DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (version_id),
+  UNIQUE KEY uq_kdv_version  (document_id, version_no),
+  UNIQUE KEY uq_kdv_checksum (document_id, checksum_sha256),
+  KEY ix_kdv_queue (approval_status, indexing_status, last_attempt_at),
+  KEY ix_kdv_gemini_doc (gemini_document_name),
+  CONSTRAINT fk_kdv_document FOREIGN KEY (document_id)      REFERENCES knowledge_document (document_id),
+  CONSTRAINT fk_kdv_file     FOREIGN KEY (original_file_id) REFERENCES uploaded_file (file_id),
+  CONSTRAINT fk_kdv_approver FOREIGN KEY (approved_by)      REFERENCES user_account (user_id),
+  CONSTRAINT fk_kdv_creator  FOREIGN KEY (created_by)       REFERENCES user_account (user_id),
+  CONSTRAINT ck_kdv_approved CHECK (approval_status <> 'APPROVED' OR
+      (approval_reference IS NOT NULL AND CHAR_LENGTH(TRIM(approval_reference)) >= 3 AND approved_by IS NOT NULL AND approved_at IS NOT NULL)),
+  CONSTRAINT ck_kdv_rejected CHECK (approval_status <> 'REJECTED' OR
+      (rejected_reason IS NOT NULL AND CHAR_LENGTH(TRIM(rejected_reason)) > 0)),
+  CONSTRAINT ck_kdv_indexed  CHECK (indexing_status <> 'INDEXED' OR
+      (approval_status = 'APPROVED' AND gemini_document_name IS NOT NULL AND indexed_at IS NOT NULL))
+) ENGINE=InnoDB;
+
+ALTER TABLE knowledge_document
+  ADD CONSTRAINT fk_kd_current_version FOREIGN KEY (current_version_id) REFERENCES knowledge_document_version (version_id);
+
+CREATE TABLE chat_conversation (
+  conversation_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  user_id         BIGINT UNSIGNED NOT NULL,
+  title           VARCHAR(160) NOT NULL,
+  status          ENUM('ACTIVE','ARCHIVED') NOT NULL DEFAULT 'ACTIVE',
+  message_count   INT UNSIGNED NOT NULL DEFAULT 0,
+  last_message_at DATETIME(3) NULL,
+  created_at      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  updated_at      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  archived_at     DATETIME(3) NULL,
+  PRIMARY KEY (conversation_id),
+  KEY ix_cc_user (user_id, status, last_message_at),
+  CONSTRAINT fk_cc_user FOREIGN KEY (user_id) REFERENCES user_account (user_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE chat_usage_log (
+  usage_id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  user_id               BIGINT UNSIGNED NULL,
+  kind                  ENUM('CHAT','INDEXING','STORE_ADMIN') NOT NULL,
+  requested_at          DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  request_date          DATE GENERATED ALWAYS AS (DATE(requested_at)) STORED,
+  model                 VARCHAR(80) NULL,
+  provider_calls        TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  input_tokens          INT UNSIGNED NULL,
+  output_tokens         INT UNSIGNED NULL,
+  total_tokens          INT UNSIGNED NULL,
+  latency_ms            INT UNSIGNED NULL,
+  outcome               ENUM('OK','NO_SUPPORT','STATUS_REDIRECT','QUOTA_STUDENT','QUOTA_GLOBAL','RATE_LIMITED','PROVIDER_QUOTA',
+                             'PROVIDER_ERROR','TIMEOUT','BLOCKED','INVALID_INPUT','DISABLED','ERROR') NOT NULL,
+  error_category        VARCHAR(40) NULL,
+  provider_status       SMALLINT UNSIGNED NULL,
+  used_file_search      TINYINT(1) NOT NULL DEFAULT 0,
+  PRIMARY KEY (usage_id),
+  KEY ix_cul_date (request_date, kind),
+  KEY ix_cul_user_date (user_id, request_date),
+  CONSTRAINT fk_cul_user FOREIGN KEY (user_id) REFERENCES user_account (user_id)
+) ENGINE=InnoDB;
+
+-- Append-only (retention job only may purge). Holds no clearance record data (BR-074).
+CREATE TABLE chat_message (
+  message_id      BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  conversation_id BIGINT UNSIGNED NOT NULL,
+  seq_no          INT UNSIGNED NOT NULL,
+  role            ENUM('USER','ASSISTANT') NOT NULL,
+  content         TEXT NOT NULL,
+  intent          ENUM('GENERAL','DOCUMENT','STATUS_REDIRECT') NULL,
+  outcome         ENUM('ANSWERED','NO_SUPPORT','STATUS_REDIRECT','UNAVAILABLE','BLOCKED') NULL,
+  citations       JSON NULL,                           -- [{documentId, versionId, title, sourceReference}]
+  usage_id        BIGINT UNSIGNED NULL,
+  model           VARCHAR(80) NULL,
+  prompt_version  VARCHAR(20) NULL,
+  was_redacted    TINYINT(1) NOT NULL DEFAULT 0,
+  created_at      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (message_id),
+  UNIQUE KEY uq_cm_seq (conversation_id, seq_no),
+  KEY ix_cm_conversation (conversation_id, created_at),
+  CONSTRAINT fk_cm_conversation FOREIGN KEY (conversation_id) REFERENCES chat_conversation (conversation_id),
+  CONSTRAINT fk_cm_usage        FOREIGN KEY (usage_id)        REFERENCES chat_usage_log (usage_id),
+  CONSTRAINT ck_cm_role_outcome CHECK (
+    (role = 'USER' AND outcome IS NULL) OR (role = 'ASSISTANT' AND outcome IS NOT NULL)),
+  CONSTRAINT ck_cm_length CHECK (CHAR_LENGTH(content) BETWEEN 1 AND 8000)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS schema_migration (
+  version     VARCHAR(40) NOT NULL,
+  description VARCHAR(200) NOT NULL,
+  applied_at  DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (version)
+) ENGINE=InnoDB;
+
+DELIMITER $$
+CREATE TRIGGER trg_chat_message_bu BEFORE UPDATE ON chat_message FOR EACH ROW
+BEGIN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'chat_message is append-only'; END$$
+CREATE TRIGGER trg_chat_message_bd BEFORE DELETE ON chat_message FOR EACH ROW
+BEGIN
+  IF @aau_chat_purge IS NULL OR @aau_chat_purge <> 1 THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'chat_message is append-only (retention job only)';
+  END IF;
+END$$
+CREATE TRIGGER trg_chat_conversation_bd BEFORE DELETE ON chat_conversation FOR EACH ROW
+BEGIN
+  IF @aau_chat_purge IS NULL OR @aau_chat_purge <> 1 THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'chat_conversation deletion is reserved for the retention job';
+  END IF;
+END$$
+CREATE TRIGGER trg_chat_usage_log_bu BEFORE UPDATE ON chat_usage_log FOR EACH ROW
+BEGIN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'chat_usage_log is append-only'; END$$
+CREATE TRIGGER trg_chat_usage_log_bd BEFORE DELETE ON chat_usage_log FOR EACH ROW
+BEGIN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'chat_usage_log is append-only'; END$$
+CREATE TRIGGER trg_kdv_bu BEFORE UPDATE ON knowledge_document_version FOR EACH ROW
+BEGIN
+  IF NOT (OLD.document_id <=> NEW.document_id) OR NOT (OLD.version_no <=> NEW.version_no)
+     OR NOT (OLD.original_file_id <=> NEW.original_file_id) OR NOT (OLD.checksum_sha256 <=> NEW.checksum_sha256)
+     OR NOT (OLD.size_bytes <=> NEW.size_bytes) OR NOT (OLD.mime_type <=> NEW.mime_type)
+     OR NOT (OLD.created_by <=> NEW.created_by) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'knowledge document version identity is immutable';
+  END IF;
+  IF OLD.approval_status = 'APPROVED' AND NEW.approval_status <> 'APPROVED' THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'an approved version cannot be un-approved; archive it';
+  END IF;
+  IF OLD.approval_status = 'REJECTED' AND NEW.approval_status <> 'REJECTED' THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'a rejected version stays rejected; upload a new version';
+  END IF;
+END$$
+CREATE TRIGGER trg_kdv_bd BEFORE DELETE ON knowledge_document_version FOR EACH ROW
+BEGIN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'knowledge versions are never deleted; archive instead'; END$$
+CREATE TRIGGER trg_kd_bd BEFORE DELETE ON knowledge_document FOR EACH ROW
+BEGIN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'knowledge documents are never deleted; archive instead'; END$$
+DELIMITER ;
+
+INSERT INTO permission (permission_code, description, is_pilot) VALUES
+ ('USE_CHATBOT',                  'Use the AAU Clearance Assistant (students)', 1),
+ ('MANAGE_KNOWLEDGE_DOCUMENTS',   'Upload, approve, version, archive and re-index official knowledge documents', 1),
+ ('VIEW_CHATBOT_USAGE',           'Read chatbot usage, limits and knowledge indexing status (aggregates only)', 1);
+
+INSERT INTO role_permission (role_id, permission_id)
+SELECT r.role_id, p.permission_id FROM role r JOIN permission p
+ WHERE (r.role_code = 'ROLE_STUDENT' AND p.permission_code = 'USE_CHATBOT')
+    OR (r.role_code = 'ROLE_SYSTEM_ADMIN' AND p.permission_code IN ('MANAGE_KNOWLEDGE_DOCUMENTS','VIEW_CHATBOT_USAGE'));
+
+INSERT INTO system_configuration (config_key, scope_type, value_json) VALUES
+ ('chatbot.enabled',                'PLATFORM', JSON_OBJECT('value', true)),
+ ('chatbot.per_student_per_minute', 'PLATFORM', JSON_OBJECT('value', 3)),                -- configurable (to confirm; BR-076)
+ ('chatbot.per_student_per_day',    'PLATFORM', JSON_OBJECT('value', 30)),               -- configurable (to confirm; BR-076)
+ ('chatbot.global_per_minute',      'PLATFORM', JSON_OBJECT('value', 10)),
+ ('chatbot.global_per_day',         'PLATFORM', JSON_OBJECT('value', 400)),
+ ('chatbot.max_message_chars',      'PLATFORM', JSON_OBJECT('value', 1000)),
+ ('chatbot.history_messages',       'PLATFORM', JSON_OBJECT('value', 12)),
+ ('chatbot.retention_days',         'PLATFORM', JSON_OBJECT('value', 180)),              -- configurable (to confirm; BR-076)
+ ('chatbot.disclaimer_en',          'PLATFORM', JSON_OBJECT('value', 'The assistant explains clearance procedures from approved AAU documents. It cannot approve or return requests, and it can make mistakes. Check important answers with the responsible office.')),
+ ('knowledge.max_file_mb',          'PLATFORM', JSON_OBJECT('value', 20)),
+ ('knowledge.allowed_mime',         'PLATFORM', JSON_ARRAY('application/pdf','application/vnd.openxmlformats-officedocument.wordprocessingml.document','text/plain','text/markdown')),
+ ('knowledge.index_retry_limit',    'PLATFORM', JSON_OBJECT('value', 3));
+
+INSERT INTO schema_migration (version, description) VALUES ('001', 'Chatbot and knowledge base');
 -- END OF SCHEMA

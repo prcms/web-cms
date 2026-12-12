@@ -10,15 +10,16 @@ SET NAMES utf8mb4;
 SET time_zone = '+00:00';
 
 -- =====================================================================
--- EXTENSION 001: CHATBOT AND KNOWLEDGE BASE  (see docs/11_CHATBOT_DESIGN.md)
+-- EXTENSION 001: CHATBOT AND KNOWLEDGE BASE  (FR-126 to FR-135, BR-072 to BR-077)
 -- The same block is appended to 03_DATABASE_SCHEMA.sql and shipped alone as
--- docs/migrations/001_chatbot_knowledge_base.sql for databases created before it.
--- Requires: user_account, uploaded_file, clearance_request, permission, role,
+-- docs/001_chatbot_knowledge_base.sql for databases created before it.
+-- Requires: user_account, uploaded_file, permission, role,
 -- role_permission, system_configuration (all defined above).
 -- New tables: knowledge_document, knowledge_document_version, chat_conversation,
 -- chat_usage_log, chat_message, stored_file_blob.
 -- NOT created on purpose: knowledge_chunks (Gemini File Search owns chunking and
--- retrieval); student or clearance copies (messages reference requests by id only).
+-- retrieval); student or clearance copies (no student/clearance data is ever
+-- read by the assistant or sent to Gemini, BR-074, BR-075).
 -- =====================================================================
 
 -- 1. uploaded_file may now hold knowledge documents (originals retained by us)
@@ -62,7 +63,7 @@ CREATE TABLE knowledge_document (
 
 -- A version is SEARCHABLE only when: approval_status = 'APPROVED' AND indexing_status = 'INDEXED'
 -- AND it is knowledge_document.current_version_id AND the document is ACTIVE.
--- indexing_status is meaningful only for APPROVED versions (PENDING = queued for upload).
+-- indexing_status follows FR-133: UPLOADED -> PROCESSING -> INDEXED | FAILED (plus ARCHIVED when retired).
 CREATE TABLE knowledge_document_version (
   version_id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   document_id           BIGINT UNSIGNED NOT NULL,
@@ -78,7 +79,7 @@ CREATE TABLE knowledge_document_version (
   approved_by           BIGINT UNSIGNED NULL,
   approved_at           DATETIME(3) NULL,
   rejected_reason       VARCHAR(500) NULL,
-  indexing_status       ENUM('PENDING','PROCESSING','INDEXED','FAILED','ARCHIVED') NOT NULL DEFAULT 'PENDING',
+  indexing_status       ENUM('UPLOADED','PROCESSING','INDEXED','FAILED','ARCHIVED') NOT NULL DEFAULT 'UPLOADED',
   gemini_store_name     VARCHAR(200) NULL,               -- fileSearchStores/... used for this version
   gemini_document_name  VARCHAR(300) NULL,               -- fileSearchStores/.../documents/... once indexed
   gemini_operation_name VARCHAR(300) NULL,               -- long-running upload operation being polled
@@ -140,30 +141,28 @@ CREATE TABLE chat_usage_log (
   output_tokens        INT UNSIGNED NULL,
   total_tokens         INT UNSIGNED NULL,
   latency_ms           INT UNSIGNED NULL,
-  outcome              ENUM('OK','NO_SUPPORT','STATUS_CARD','QUOTA_STUDENT','QUOTA_GLOBAL','RATE_LIMITED','PROVIDER_QUOTA',
+  outcome              ENUM('OK','NO_SUPPORT','STATUS_REDIRECT','QUOTA_STUDENT','QUOTA_GLOBAL','RATE_LIMITED','PROVIDER_QUOTA',
                             'PROVIDER_ERROR','TIMEOUT','BLOCKED','INVALID_INPUT','DISABLED','ERROR') NOT NULL,
   error_category       VARCHAR(40) NULL,
   provider_status      SMALLINT UNSIGNED NULL,
   used_file_search     TINYINT(1) NOT NULL DEFAULT 0,
-  used_personal_context TINYINT(1) NOT NULL DEFAULT 0,
   PRIMARY KEY (usage_id),
   KEY ix_cul_date (request_date, kind),
   KEY ix_cul_user_date (user_id, request_date),
   CONSTRAINT fk_cul_user FOREIGN KEY (user_id) REFERENCES user_account (user_id)
 ) ENGINE=InnoDB;
 
--- Append-only (see triggers). A returned status card is NOT stored: the UI reads live data through
--- GET /chatbot/status-cards, so no student or clearance data is duplicated here.
+-- Append-only (see triggers). Status questions never read clearance data; the assistant
+-- directs the student to /student/requests (BR-074, FR-129, UC-51).
 CREATE TABLE chat_message (
   message_id      BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   conversation_id BIGINT UNSIGNED NOT NULL,
   seq_no          INT UNSIGNED NOT NULL,
   role            ENUM('USER','ASSISTANT') NOT NULL,
   content         TEXT NOT NULL,
-  intent          ENUM('GENERAL','DOCUMENT','PERSONAL','BOTH') NULL,        -- set on USER rows
-  outcome         ENUM('ANSWERED','NO_SUPPORT','STATUS_CARD','FALLBACK','BLOCKED') NULL,   -- set on ASSISTANT rows
-  citations       JSON NULL,                                                 -- [{documentId, versionId, title, pageNumber}]
-  request_id      BIGINT UNSIGNED NULL,                                      -- request whose context was used or shown
+  intent          ENUM('GENERAL','DOCUMENT','STATUS_REDIRECT') NULL,         -- set on USER rows
+  outcome         ENUM('ANSWERED','NO_SUPPORT','STATUS_REDIRECT','UNAVAILABLE','BLOCKED') NULL, -- set on ASSISTANT rows
+  citations       JSON NULL,                                                 -- [{documentId, versionId, title, sourceReference}]
   usage_id        BIGINT UNSIGNED NULL,
   model           VARCHAR(80) NULL,
   prompt_version  VARCHAR(20) NULL,
@@ -173,7 +172,6 @@ CREATE TABLE chat_message (
   UNIQUE KEY uq_cm_seq (conversation_id, seq_no),
   KEY ix_cm_conversation (conversation_id, created_at),
   CONSTRAINT fk_cm_conversation FOREIGN KEY (conversation_id) REFERENCES chat_conversation (conversation_id),
-  CONSTRAINT fk_cm_request      FOREIGN KEY (request_id)      REFERENCES clearance_request (request_id),
   CONSTRAINT fk_cm_usage        FOREIGN KEY (usage_id)        REFERENCES chat_usage_log (usage_id),
   CONSTRAINT ck_cm_role_outcome CHECK (
     (role = 'USER' AND outcome IS NULL) OR (role = 'ASSISTANT' AND outcome IS NOT NULL)),
@@ -190,20 +188,6 @@ CREATE TABLE IF NOT EXISTS schema_migration (
 
 -- 6. Triggers
 DELIMITER $$
-
--- Conversations: owner of the request context must be the conversation owner (defence in depth).
-CREATE TRIGGER trg_chat_message_bi BEFORE INSERT ON chat_message FOR EACH ROW
-BEGIN
-  DECLARE v_owner   BIGINT UNSIGNED;
-  DECLARE v_student BIGINT UNSIGNED;
-  IF NEW.request_id IS NOT NULL THEN
-    SELECT user_id INTO v_owner FROM chat_conversation WHERE conversation_id = NEW.conversation_id;
-    SELECT student_id INTO v_student FROM clearance_request WHERE request_id = NEW.request_id;
-    IF v_owner IS NULL OR v_student IS NULL OR v_owner <> v_student THEN
-      SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'chat context request must belong to the conversation owner';
-    END IF;
-  END IF;
-END$$
 
 CREATE TRIGGER trg_chat_message_bu BEFORE UPDATE ON chat_message FOR EACH ROW
 BEGIN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'chat_message is append-only'; END$$
@@ -265,14 +249,13 @@ SELECT r.role_id, p.permission_id FROM role r JOIN permission p
 -- Runtime-editable settings. Effective global daily limit = MIN(chatbot.global_per_day, env CHATBOT_DAILY_LIMIT).
 INSERT INTO system_configuration (config_key, scope_type, value_json) VALUES
  ('chatbot.enabled',                'PLATFORM', JSON_OBJECT('value', true)),
- ('chatbot.personal_context_enabled','PLATFORM', JSON_OBJECT('value', false)),
- ('chatbot.per_student_per_minute', 'PLATFORM', JSON_OBJECT('value', 3)),
- ('chatbot.per_student_per_day',    'PLATFORM', JSON_OBJECT('value', 30)),
+ ('chatbot.per_student_per_minute', 'PLATFORM', JSON_OBJECT('value', 3)),                -- configurable (to confirm; BR-076)
+ ('chatbot.per_student_per_day',    'PLATFORM', JSON_OBJECT('value', 30)),               -- configurable (to confirm; BR-076)
  ('chatbot.global_per_minute',      'PLATFORM', JSON_OBJECT('value', 10)),
  ('chatbot.global_per_day',         'PLATFORM', JSON_OBJECT('value', 400)),
  ('chatbot.max_message_chars',      'PLATFORM', JSON_OBJECT('value', 1000)),
  ('chatbot.history_messages',       'PLATFORM', JSON_OBJECT('value', 12)),
- ('chatbot.retention_days',         'PLATFORM', JSON_OBJECT('value', 180)),
+ ('chatbot.retention_days',         'PLATFORM', JSON_OBJECT('value', 180)),              -- configurable (to confirm; BR-076)
  ('chatbot.disclaimer_en',          'PLATFORM', JSON_OBJECT('value', 'The assistant explains clearance procedures from approved AAU documents. It cannot approve or return requests, and it can make mistakes. Check important answers with the responsible office.')),
  ('knowledge.max_file_mb',          'PLATFORM', JSON_OBJECT('value', 20)),
  ('knowledge.allowed_mime',         'PLATFORM', JSON_ARRAY('application/pdf','application/vnd.openxmlformats-officedocument.wordprocessingml.document','text/plain','text/markdown')),
