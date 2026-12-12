@@ -147,6 +147,35 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/SessionUser' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /auth/dev-users:
+    get:
+      tags: [Auth, Dev]
+      summary: Dev-only list of seeded users for the sign-in picker
+      description: |
+        Registered only when `DEV_LOGIN_ENABLED=true` AND `NODE_ENV` is not `production` (same rule as
+        `/auth/dev-login`); otherwise `404 NOT_FOUND`. The frontend shows the dev picker only when this call succeeds.
+      operationId: listDevUsers
+      security: []
+      x-roles: [PUBLIC]
+      x-phase: 1
+      responses:
+        '200':
+          description: Seeded users grouped for the picker
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [email, fullName, roleTitle]
+                  properties:
+                    email: { type: string, format: email }
+                    fullName: { type: string }
+                    roleTitle: { type: string }
+                    collegeCode: { type: string, nullable: true }
+              example:
+                - { email: abebe.bekele@aau.edu.et, fullName: Abebe Bekele Tadesse, roleTitle: Student, collegeCode: CNCS }
+        '404': { $ref: '#/components/responses/NotFound' }
   /auth/logout:
     post:
       tags: [Auth]
@@ -930,7 +959,7 @@ paths:
               properties:
                 receiptNo: { type: string, example: '05-114-2208' }
                 receiptDate: { type: string, format: date }
-                station: { type: string, example: Woreda 05, Arada }
+                station: { type: string, example: 'Woreda 05, Arada' }
                 transactionId: { type: string, example: FT26341K2W8P }
                 paymentDate: { type: string, format: date }
                 amountEntered: { type: number, example: 300 }
@@ -1042,3 +1071,3360 @@ paths:
                 properties:
                   valid: { type: boolean, enum: [false] }
         '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  # ===================================================================== OFFICE
+  /office/dashboard:
+    get:
+      tags: [Office]
+      summary: Office dashboard (any office role)
+      description: |
+        KPI tiles depend on the office type (generic list of `{key, label, value, note, tone}`): pending, overdue,
+        returned-waiting-for-student, approved this month for most offices; for the Registrar Office: ready,
+        waiting on earlier offices, Lost ID Payment 2 evidence, completed this month; for Kennedy Library: counts
+        by scope (local, cross-college Graduate, cross-college Lost ID); for Campus Police: to verify, returned,
+        verified this month, views logged today. The overdue banner text uses the configured limits (DC-04).
+      operationId: getOfficeDashboard
+      x-roles: [OFFICE_ROLES]
+      x-phase: 6
+      responses:
+        '200':
+          description: Dashboard
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OfficeDashboard' }
+              example:
+                kpis:
+                  - { key: pending, label: Pending tasks, value: 6, note: 4 new · 2 overdue, tone: info }
+                  - { key: overdue, label: Overdue, value: 2, note: oldest since 4 Dec, tone: danger }
+                  - { key: returned, label: 'Returned, waiting for student', value: 3, note: 1 resubmitted today, tone: warning }
+                  - { key: approved_month, label: Approved this month, value: 41, note: avg. turnaround 1.4 days, tone: success }
+                overdueBanner: { overdueCount: 2, text: '2 tasks are overdue (waiting more than 3 days). Overdue tasks are also reported to the College Administrator.' }
+                tasks: []
+                scope: { officeTitle: Department Office · Information Science, collegeName: College of Natural and Computational Sciences, forms: [Undergraduate], roleTitle: Department Officer }
+                announcements: []
+  /office/tasks:
+    get:
+      tags: [Office]
+      summary: My office's task queue
+      description: |
+        Tasks of the caller's office only (plus, for Kennedy Library, tasks of its cross-college scope), ordered
+        oldest waiting first by default. A task appears here only when it is `PENDING`, or was decided, or is
+        `RETURNED`, because the engine activates a task only after the previous mandatory office approved
+        (FR-033). Exception: the Registrar Office also sees its `WAITING` tasks (tab `WAITING`, read-only,
+        FR-039). `WAITING` for any other role answers `422`. Tab meanings: PENDING = `PENDING` and not overdue
+        and round 1; OVERDUE = `PENDING` with `overdue_at` set; RESUBMITTED = `PENDING` with `round_no > 1`;
+        RETURNED = `RETURNED` (waiting for the student); DECIDED = approved or returned by my office;
+        WAITING = Registrar only; PAYMENT_2 = Registrar only, Lost ID tasks whose Payment 2 evidence is `SUBMITTED`.
+      operationId: listOfficeTasks
+      x-roles: [OFFICE_ROLES]
+      x-phase: 6
+      parameters:
+        - { name: tab, in: query, required: true, schema: { $ref: '#/components/schemas/TaskTab' } }
+        - { $ref: '#/components/parameters/Q' }
+        - { name: typeCode, in: query, schema: { $ref: '#/components/schemas/FormTypeCode' } }
+        - { name: owningCollegeId, in: query, description: Kennedy Library only, schema: { type: integer } }
+        - { name: scopeTag, in: query, description: Kennedy Library only, schema: { type: string, enum: [LOCAL, CROSS_COLLEGE] } }
+        - { name: sort, in: query, schema: { type: string, enum: [OLDEST_FIRST, NEWEST_FIRST], default: OLDEST_FIRST } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses:
+        '200':
+          description: Task list with tab counts
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/PageInfo' }
+                  - type: object
+                    required: [counts, items]
+                    properties:
+                      counts: { $ref: '#/components/schemas/TaskTabCounts' }
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/TaskListItem' }
+              example:
+                page: 1
+                pageSize: 20
+                total: 6
+                counts: { PENDING: 4, OVERDUE: 2, RESUBMITTED: 1, RETURNED: 3, DECIDED: 41, WAITING: 0, PAYMENT_2: 0 }
+                items:
+                  - { taskId: 7001, requestId: 501, referenceNo: 2026-UG-000124, studentName: Abebe Bekele Tadesse, studentNumber: UGR/1234/14, typeCode: UNDERGRADUATE, formName: Undergraduate, owningCollege: CNCS, scopeTag: null, receivedAt: '2026-12-06T09:12:00.000Z', waitingSeconds: 345600, waitingLabel: 4 d, displayState: OVERDUE, earlierOffices: { approved: 0, total: 0 }, officeTitle: Department Office · Information Science }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /office/tasks/next:
+    get:
+      tags: [Office]
+      summary: Next pending task for me ("Open next pending task")
+      operationId: getNextTask
+      x-roles: [OFFICE_ROLES]
+      x-phase: 6
+      responses:
+        '200':
+          description: 'The oldest `PENDING` task of my office, or `taskId: null`'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [taskId, remaining]
+                properties:
+                  taskId: { type: integer, nullable: true }
+                  referenceNo: { type: string, nullable: true }
+                  studentName: { type: string, nullable: true }
+                  remaining: { type: integer }
+  /office/tasks/{taskId}:
+    get:
+      tags: [Office]
+      summary: Review one task
+      description: |
+        Request information is limited to the fields in `workflow_stage.visible_fields` (FR-029, minimum data).
+        The route shows status of other offices but never their notes (BR-030). `history` shows only events that
+        concern this office. Student photo and identity data are not included; they are opened separately and logged.
+        `actions.canApprove` is false when the task is not `PENDING`, or a mandatory earlier office has not
+        approved (Registrar view of a waiting request), or a payment verification is required (use the
+        payment-verification endpoints), with `blockedReason` explaining why (BR-028, BR-050).
+      operationId: getTaskReview
+      x-roles: [OFFICE_ROLES]
+      x-phase: 6
+      parameters:
+        - { $ref: '#/components/parameters/TaskId' }
+      responses:
+        '200':
+          description: Task review
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskReview' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /office/tasks/{taskId}/approve:
+    post:
+      tags: [Office]
+      summary: Approve the task
+      description: |
+        In one transaction: the decider's active approving assignment on the task's office is checked, the task
+        must be `PENDING`, the checklist answers are stored, an `approval_decision` is appended, the task becomes
+        `APPROVED`, the next applicable stage becomes `PENDING` (`reminder_due_at` and `overdue_due_at` are
+        computed from settings), history and audit are written, and the student and next office are notified.
+        When the approved task is the Registrar's (the last stage): the request becomes `COMPLETED`, the
+        Completion Record PDF with QR and hash is generated, the `college_record` row is created in state `NEW`,
+        and the student and College Administrator are notified (BR-053). Tasks that need payment verification
+        answer `409 PAYMENT_VERIFICATION_REQUIRED`.
+      operationId: approveTask
+      x-roles: [OFFICE_ROLES]
+      x-phase: 6
+      parameters:
+        - { $ref: '#/components/parameters/TaskId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ApproveRequest' }
+            example: { internalNote: null, checklist: [ { checklistItemId: 1, isChecked: true }, { checklistItemId: 2, isChecked: true } ] }
+      responses:
+        '200':
+          description: Decision recorded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DecisionResult' }
+              example:
+                decisionId: 8101
+                decisionType: APPROVED
+                taskId: 7001
+                requestId: 501
+                requestStatus: IN_REVIEW
+                nextOfficeTitle: Student Services
+                nextTaskId: 7002
+                completed: false
+                completionDocumentId: null
+                auditRef: AUD-2026-000231
+                notified: { student: true, nextOffice: true, collegeAdmin: false }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /office/tasks/{taskId}/return:
+    post:
+      tags: [Office]
+      summary: Return the task to the student with a reason
+      description: |
+        The reason is mandatory and is shown to the student exactly as written (BR-029, FR-031). `correctItemIds`
+        lists what the student may change (FR-076); at least one is required. The task becomes `RETURNED`, the
+        request `RETURNED`, later tasks stay `WAITING`. After the student resubmits, the same task returns to
+        `PENDING` (BR-032).
+      operationId: returnTask
+      x-roles: [OFFICE_ROLES]
+      x-phase: 6
+      parameters:
+        - { $ref: '#/components/parameters/TaskId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReturnRequest' }
+            example: { reasonCategoryId: 3, reason: Outstanding lab equipment. Please clear it at the department store., correctItemIds: [4], internalNote: null, checklist: [] }
+      responses:
+        '200':
+          description: Returned
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DecisionResult' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422':
+          description: Reason missing or empty, or no correct-item chosen
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: VALIDATION_FAILED, message: A written reason is required before you can return a task., details: [ { field: reason, message: A written reason is required before you can return a task. } ] } }
+  /office/tasks/{taskId}/payment-verification/approve:
+    post:
+      tags: [Office]
+      summary: 'Verify the payment and approve the task (Campus Police: Payment 1; Registrar: Payment 2)'
+      description: |
+        For the stage that verifies a payment (`payment_type.verify_office_type_id` equals the task's office
+        type). Requires the payment to be `SUBMITTED`; otherwise `409 PAYMENT_NOT_READY`. Appends a
+        `payment_verification` row (`VERIFIED`), then performs the same approval as `/approve`. For the Registrar
+        Office this also completes the request. `WOREDA_POLICE` can be verified only by the Campus Police office
+        type and `ID_REPLACEMENT` only by the Registrar Office type (BR-045); no cross-verification counts.
+      operationId: verifyPaymentAndApprove
+      x-roles: [ROLE_CAMPUS_POLICE_OFFICER, ROLE_REGISTRAR_OFFICER]
+      x-phase: 7
+      parameters:
+        - { $ref: '#/components/parameters/TaskId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ApproveRequest' }
+      responses:
+        '200':
+          description: Payment verified and task approved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DecisionResult' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /office/tasks/{taskId}/payment-verification/return:
+    post:
+      tags: [Office]
+      summary: Return the payment evidence to the student
+      description: |
+        Appends a `payment_verification` row (`RETURNED`, reason mandatory), sets the payment `RETURNED`, the task
+        `RETURNED` and the request `RETURNED`. The student re-uploads through
+        `PUT /requests/{requestId}/payments/{paymentCode}/evidence`, which sets the payment `SUBMITTED` and the
+        task `PENDING` again. The old evidence file stays in the evidence history (FR-071).
+      operationId: returnPaymentEvidence
+      x-roles: [ROLE_CAMPUS_POLICE_OFFICER, ROLE_REGISTRAR_OFFICER]
+      x-phase: 7
+      parameters:
+        - { $ref: '#/components/parameters/TaskId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReturnRequest' }
+      responses:
+        '200':
+          description: Returned
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DecisionResult' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /office/tasks/{taskId}/student-photo:
+    get:
+      tags: [Office]
+      summary: Open the student photo (Campus Police only, logged)
+      description: Writes a `record_view_log` row (`STUDENT_PHOTO`) before returning. `404` when the student has no photo (the UI shows a placeholder).
+      operationId: getStudentPhotoForTask
+      x-roles: [ROLE_CAMPUS_POLICE_OFFICER]
+      x-phase: 7
+      parameters:
+        - { $ref: '#/components/parameters/TaskId' }
+      responses:
+        '200':
+          description: Image bytes
+          content:
+            image/jpeg: { schema: { type: string, format: binary } }
+            image/png: { schema: { type: string, format: binary } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /office/decisions:
+    get:
+      tags: [Office]
+      summary: My decisions (read-only, audit-protected)
+      operationId: listMyDecisions
+      x-roles: [OFFICE_ROLES]
+      x-phase: 6
+      parameters:
+        - { name: result, in: query, schema: { type: string, enum: [ALL, APPROVED, RETURNED], default: ALL } }
+        - { $ref: '#/components/parameters/Q' }
+        - { $ref: '#/components/parameters/Period' }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses:
+        '200':
+          description: Only the caller's own decisions
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/PageInfo' }
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/MyDecision' }
+  /office/access-log:
+    get:
+      tags: [Office]
+      summary: My access log (Campus Police)
+      description: Every view of a student photo, identity data or receipt by the caller. Nobody can edit or delete it (FR-113, BR-068).
+      operationId: listMyAccessLog
+      x-roles: [ROLE_CAMPUS_POLICE_OFFICER]
+      x-phase: 7
+      parameters:
+        - { name: item, in: query, schema: { type: string, enum: [ALL, STUDENT_PHOTO, IDENTITY_DATA, POLICE_RECEIPT, PAYMENT_RECEIPT], default: ALL } }
+        - { $ref: '#/components/parameters/Q' }
+        - { $ref: '#/components/parameters/Period' }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses:
+        '200':
+          description: View log rows
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/PageInfo' }
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/AccessLogItem' }
+  /office/records:
+    get:
+      tags: [Office]
+      summary: Completed records of my college (Registrar Office)
+      operationId: listRegistrarRecords
+      x-roles: [ROLE_REGISTRAR_OFFICER]
+      x-phase: 6
+      parameters:
+        - { name: typeCode, in: query, schema: { $ref: '#/components/schemas/FormTypeCode' } }
+        - { $ref: '#/components/parameters/Q' }
+        - { $ref: '#/components/parameters/Period' }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses:
+        '200':
+          description: Records, newest first. Search by reference, official form number or student.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/PageInfo' }
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/RecordListItem' }
+  /office/records/{requestId}:
+    get:
+      tags: [Office]
+      summary: One completed record (Registrar Office)
+      operationId: getRegistrarRecord
+      x-roles: [ROLE_REGISTRAR_OFFICER]
+      x-phase: 6
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      responses:
+        '200':
+          description: Record detail with approval marks and history
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ===================================================================== COLLEGE ADMINISTRATOR
+  /college/dashboard:
+    get:
+      tags: [College]
+      summary: College console dashboard
+      description: |
+        Monitoring only (BR-007, FR-017). KPIs: requests in review, overdue tasks escalated, returned, completed
+        this month, new completed records not yet filed. Office performance covers every office of the college.
+      operationId: getCollegeDashboard
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      responses:
+        '200':
+          description: Dashboard
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CollegeDashboard' }
+  /college/requests:
+    get:
+      tags: [College]
+      summary: College requests (monitoring)
+      operationId: listCollegeRequests
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { name: tab, in: query, required: true, schema: { type: string, enum: [ALL, IN_REVIEW, OVERDUE, RETURNED, COMPLETED] } }
+        - { name: typeCode, in: query, schema: { $ref: '#/components/schemas/FormTypeCode' } }
+        - { name: officeId, in: query, schema: { type: integer } }
+        - { $ref: '#/components/parameters/Q' }
+        - { $ref: '#/components/parameters/Period' }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses:
+        '200':
+          description: Requests owned by the college (never drafts)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/PageInfo' }
+                  - type: object
+                    required: [counts, items]
+                    properties:
+                      counts:
+                        type: object
+                        properties:
+                          ALL: { type: integer }
+                          IN_REVIEW: { type: integer }
+                          OVERDUE: { type: integer }
+                          RETURNED: { type: integer }
+                          COMPLETED: { type: integer }
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/CollegeRequestItem' }
+  /college/requests/{requestId}:
+    get:
+      tags: [College]
+      summary: Request detail, supervisor view
+      description: |
+        Request information, route status with approver names and dates, escalation log, history, and the
+        supervisor actions available. There are no approve or return actions. Kennedy Library tasks of a
+        cross-college scope can be reminded but not reassigned (FR-047).
+      operationId: getCollegeRequest
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { $ref: '#/components/parameters/RequestId' }
+      responses:
+        '200':
+          description: Supervisor view
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CollegeRequestDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /college/overdue:
+    get:
+      tags: [College]
+      summary: Overdue tasks and escalations
+      description: The banner text carries the configured limits (reminder after N days, overdue after M days) read from settings.
+      operationId: listOverdueTasks
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      responses:
+        '200':
+          description: Overdue tasks of the college
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [limitsText, items]
+                properties:
+                  limitsText: { type: string, example: 'Waiting times are set by the System Administrator per office: reminder after 2 days, overdue after 3 days.' }
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/OverdueItem' }
+  /college/tasks/{taskId}/remind:
+    post:
+      tags: [College]
+      summary: Send a reminder to the office
+      operationId: remindOffice
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { $ref: '#/components/parameters/TaskId' }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: { type: string, maxLength: 500 }
+      responses:
+        '200':
+          description: Reminder logged (`task_escalation` MANUAL_REMINDER), history and audit written, officers notified
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EscalationEntry' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /college/tasks/{taskId}/reassign:
+    post:
+      tags: [College]
+      summary: Reassign a pending task to another officer of the same office
+      description: |
+        The new officer must hold an active approving assignment on the same office. Not allowed for
+        cross-college offices (Kennedy): `409 CONFLICT`. Reassigning never approves anything.
+      operationId: reassignTask
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { $ref: '#/components/parameters/TaskId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [officerId]
+              properties:
+                officerId: { type: integer }
+                note: { type: string, maxLength: 500 }
+      responses:
+        '200':
+          description: Reassigned (`task_escalation` REASSIGNED)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EscalationEntry' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /college/tasks/unassigned:
+    get:
+      tags: [College]
+      summary: Pending tasks with no assigned officer
+      operationId: listUnassignedTasks
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      responses:
+        '200':
+          description: Unassigned tasks
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [taskId, referenceNo, typeCode, officeId, officeTitle]
+                  properties:
+                    taskId: { type: integer }
+                    referenceNo: { type: string }
+                    typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+                    officeId: { type: integer }
+                    officeTitle: { type: string }
+  /college/tasks/{taskId}/assign:
+    post:
+      tags: [College]
+      summary: Assign an unassigned task to an officer
+      operationId: assignTask
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { $ref: '#/components/parameters/TaskId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [officerId]
+              properties:
+                officerId: { type: integer }
+      responses:
+        '200':
+          description: Assigned
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EscalationEntry' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /college/offices:
+    get:
+      tags: [College]
+      summary: Offices of my college
+      description: Every office of the college is managed here, including Student Services, Finance, Bookstore, Property, Student Business Affairs and Campus Police (DC-12). Kennedy Library is not listed (it is cross-college).
+      operationId: listCollegeOffices
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      responses:
+        '200':
+          description: Offices
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/OfficeListItem' }
+    post:
+      tags: [College]
+      summary: Create an office
+      operationId: createCollegeOffice
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OfficeInput' }
+            example: { officeTypeCode: LIBRARY, departmentId: null, titleEn: College Library Office, titleAm: null, titleOm: null, effectiveFrom: '2026-12-10', status: ACTIVE, officerUserIds: [] }
+      responses:
+        '201':
+          description: Created (audited)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OfficeDetail' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /college/offices/{officeId}:
+    get:
+      tags: [College]
+      summary: Office detail and performance
+      operationId: getCollegeOffice
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { $ref: '#/components/parameters/OfficeId' }
+      responses:
+        '200':
+          description: Detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OfficeDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [College]
+      summary: Edit an office (titles, status dates)
+      operationId: updateCollegeOffice
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { $ref: '#/components/parameters/OfficeId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OfficeInput' }
+      responses:
+        '200':
+          description: Updated (audited)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OfficeDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /college/offices/{officeId}/deactivate:
+    post:
+      tags: [College]
+      summary: Deactivate an office
+      description: Refused with `409 OFFICE_HAS_OPEN_TASKS` while the office has `PENDING` or `RETURNED` tasks. Reassign or finish them first.
+      operationId: deactivateCollegeOffice
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { $ref: '#/components/parameters/OfficeId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReasonBody' }
+      responses:
+        '200':
+          description: Deactivated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OfficeDetail' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /college/staff:
+    get:
+      tags: [College]
+      summary: Officers and assignments of my college
+      operationId: listCollegeStaff
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { name: officeId, in: query, schema: { type: integer } }
+        - { name: status, in: query, schema: { type: string, enum: [ACTIVE, INACTIVE, INVITED, EXPIRED] } }
+        - { $ref: '#/components/parameters/Q' }
+      responses:
+        '200':
+          description: Staff
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/StaffItem' }
+    post:
+      tags: [College]
+      summary: Create an officer account and assign it to an office
+      description: |
+        The role comes from the office type, never from the form. A College Administrator role cannot be
+        created here (`409 ROLE_COMBINATION_NOT_ALLOWED`). The officer receives an invitation email and becomes
+        `ACTIVE` at the first Google sign-in. Only `@aau.edu.et` addresses are accepted.
+      operationId: createCollegeOfficer
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateOfficerRequest' }
+            example: { fullName: Samrawit Desta, email: samrawit.d@aau.edu.et, phone: null, officeId: 12, validFrom: '2026-12-10', validUntil: '2027-08-31' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffItem' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /college/staff/{userId}:
+    patch:
+      tags: [College]
+      summary: Change an officer's office or validity dates
+      operationId: updateCollegeOfficer
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { $ref: '#/components/parameters/UserId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                officeId: { type: integer }
+                validFrom: { type: string, format: date }
+                validUntil: { type: string, format: date, nullable: true }
+      responses:
+        '200':
+          description: Updated (audited)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffItem' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /college/staff/{userId}/deactivate:
+    post:
+      tags: [College]
+      summary: Deactivate an officer account
+      description: Reason mandatory. Earlier decisions stay unchanged (FR-005). Open tasks stay with the office and the College Administrator is told to reassign them.
+      operationId: deactivateCollegeOfficer
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { $ref: '#/components/parameters/UserId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReasonBody' }
+      responses:
+        '200':
+          description: Deactivated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffItem' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /college/records:
+    get:
+      tags: [College]
+      summary: Completed records of my college
+      operationId: listCollegeRecords
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { name: typeCode, in: query, schema: { $ref: '#/components/schemas/FormTypeCode' } }
+        - { name: filing, in: query, schema: { type: string, enum: [ALL, NEW, FILED], default: ALL } }
+        - { $ref: '#/components/parameters/Q' }
+        - { $ref: '#/components/parameters/Period' }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses:
+        '200':
+          description: Records
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/PageInfo' }
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/RecordListItem' }
+  /college/records/{recordId}:
+    get:
+      tags: [College]
+      summary: One completed record
+      operationId: getCollegeRecord
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { name: recordId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200':
+          description: Record detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /college/records/{recordId}/file:
+    post:
+      tags: [College]
+      summary: Mark a completed record as filed
+      description: Sets `college_record.record_state` to `FILED`. It needs no approval and never changes the request status, which is already `COMPLETED` (BR-053, DC-15). Transfer to central records is post-pilot.
+      operationId: markRecordFiled
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { name: recordId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200':
+          description: Filed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordListItem' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /college/settings:
+    get:
+      tags: [College]
+      summary: College settings (profile, labels, Lost ID fee)
+      operationId: getCollegeSettings
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      responses:
+        '200':
+          description: Settings. College name, code, campus and programs are read-only (System Administrator).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CollegeSettings' }
+    patch:
+      tags: [College]
+      summary: Update permitted labels and the Lost ID fee of my college
+      description: Stored in `role_title` (college override) and `system_configuration` (COLLEGE scope). Changing a label never changes permissions or history (BR-004, FR-118). Audited.
+      operationId: updateCollegeSettings
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CollegeSettingsUpdate' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CollegeSettings' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /college/audit:
+    get:
+      tags: [College]
+      summary: Audit log of my college
+      description: Read-only and append-only. Scope is the own college only (FR-114 scope; BR-068).
+      operationId: listCollegeAudit
+      x-roles: [ROLE_COLLEGE_ADMIN]
+      x-phase: 9
+      parameters:
+        - { $ref: '#/components/parameters/Q' }
+        - { name: action, in: query, schema: { type: string } }
+        - { $ref: '#/components/parameters/Period' }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses:
+        '200':
+          description: Audit entries
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/PageInfo' }
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/AuditItem' }
+  /manage/announcements:
+    get:
+      tags: [Announcements]
+      summary: Announcements I can manage
+      description: College Administrator sees the own college's announcements plus read-only university ones; System Administrator sees all.
+      operationId: listManagedAnnouncements
+      x-roles: [ROLE_COLLEGE_ADMIN, ROLE_SYSTEM_ADMIN]
+      x-phase: 9
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [ALL, DRAFT, SCHEDULED, PUBLISHED, UNPUBLISHED], default: ALL } }
+      responses:
+        '200':
+          description: Announcements
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ManagedAnnouncement' }
+    post:
+      tags: [Announcements]
+      summary: Create an announcement (draft, publish now or schedule)
+      description: |
+        Pilot: English text only (`titleEn`, `bodyEn`); other languages are post-pilot and readers fall back to
+        English. College Administrator creates COLLEGE scope only; System Administrator creates UNIVERSITY or
+        COLLEGE scope. Publishing notifies the audience (type `ANNOUNCEMENT`). Droppable feature (00_OVERVIEW).
+      operationId: createAnnouncement
+      x-roles: [ROLE_COLLEGE_ADMIN, ROLE_SYSTEM_ADMIN]
+      x-phase: 9
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnnouncementInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedAnnouncement' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /manage/announcements/{announcementId}:
+    patch:
+      tags: [Announcements]
+      summary: Edit an announcement
+      operationId: updateAnnouncement
+      x-roles: [ROLE_COLLEGE_ADMIN, ROLE_SYSTEM_ADMIN]
+      x-phase: 9
+      parameters:
+        - { name: announcementId, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnnouncementInput' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedAnnouncement' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Announcements]
+      summary: Delete a draft announcement
+      description: Only `DRAFT` rows are deleted; a published one is unpublished instead.
+      operationId: deleteAnnouncementDraft
+      x-roles: [ROLE_COLLEGE_ADMIN, ROLE_SYSTEM_ADMIN]
+      x-phase: 9
+      parameters:
+        - { name: announcementId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '204': { description: Deleted }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /manage/announcements/{announcementId}/publish:
+    post:
+      tags: [Announcements]
+      summary: Publish now
+      operationId: publishAnnouncement
+      x-roles: [ROLE_COLLEGE_ADMIN, ROLE_SYSTEM_ADMIN]
+      x-phase: 9
+      parameters:
+        - { name: announcementId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200':
+          description: Published
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedAnnouncement' }
+  /manage/announcements/{announcementId}/unpublish:
+    post:
+      tags: [Announcements]
+      summary: Unpublish (or cancel a scheduled one)
+      operationId: unpublishAnnouncement
+      x-roles: [ROLE_COLLEGE_ADMIN, ROLE_SYSTEM_ADMIN]
+      x-phase: 9
+      parameters:
+        - { name: announcementId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200':
+          description: Unpublished
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedAnnouncement' }
+
+  # ===================================================================== SYSTEM ADMINISTRATOR
+  /admin/dashboard:
+    get:
+      tags: [Admin]
+      summary: Platform console dashboard (aggregates only, never request content)
+      operationId: getAdminDashboard
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      responses:
+        '200':
+          description: Dashboard
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDashboard' }
+  /admin/colleges:
+    get:
+      tags: [Admin]
+      summary: Colleges
+      operationId: listColleges
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { name: campus, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, enum: [ACTIVE, INACTIVE] } }
+        - { $ref: '#/components/parameters/Q' }
+      responses:
+        '200':
+          description: Colleges with administrator and counts
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/AdminCollege' }
+    post:
+      tags: [Admin]
+      summary: Register a college
+      description: '`409 DUPLICATE_CODE` when the code exists (message: "This code already exists. Codes must be unique."). Audited.'
+      operationId: createCollege
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CollegeInput' }
+            example: { code: LAW, nameEn: School of Law, nameAm: null, nameOm: null, campus: 6 Kilo }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminCollege' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /admin/colleges/{collegeId}:
+    get:
+      tags: [Admin]
+      summary: College detail
+      operationId: getCollege
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/CollegeId' }
+      responses:
+        '200':
+          description: Detail with programs and administrator
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminCollegeDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Admin]
+      summary: Edit a college (name, campus)
+      description: Changing `campus` changes which colleges use Kennedy Library as the local library (DC-13). Audited.
+      operationId: updateCollege
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/CollegeId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CollegeInput' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminCollege' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/colleges/{collegeId}/deactivate:
+    post:
+      tags: [Admin]
+      summary: Deactivate a college
+      description: Refused with `409 COLLEGE_HAS_OPEN_REQUESTS` while requests are `IN_REVIEW` or `RETURNED`. Completed records are kept (FR-009).
+      operationId: deactivateCollege
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/CollegeId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReasonBody' }
+      responses:
+        '200':
+          description: Deactivated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminCollege' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/colleges/{collegeId}/administrator:
+    post:
+      tags: [Admin]
+      summary: Create the College Administrator of a college
+      description: |
+        One active College Administrator per college (FR-010): `409 ADMIN_ALREADY_EXISTS` otherwise. The role is
+        never combined with Registrar Officer (`ROLE_COMBINATION_NOT_ALLOWED`). The person signs in with Google;
+        no password is created. Invitation email is sent; account becomes `ACTIVE` at first sign-in.
+      operationId: createCollegeAdministrator
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/CollegeId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateCollegeAdminRequest' }
+            example: { fullName: Meaza Fikru, email: meaza.f@aau.edu.et, phone: null, validFrom: '2026-12-10', validUntil: '2028-08-31' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminUserItem' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /admin/colleges/{collegeId}/departments:
+    get:
+      tags: [Admin]
+      summary: Departments of a college
+      operationId: listDepartments
+      x-roles: [ROLE_SYSTEM_ADMIN, ROLE_COLLEGE_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/CollegeId' }
+      responses:
+        '200':
+          description: 'Departments (College Administrator: own college only)'
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/DepartmentItem' }
+    post:
+      tags: [Admin]
+      summary: Add a department
+      operationId: createDepartment
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/CollegeId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [nameEn]
+              properties:
+                nameEn: { type: string }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DepartmentItem' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/colleges/{collegeId}/programs:
+    get:
+      tags: [Admin]
+      summary: Programs of a college
+      operationId: listPrograms
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/CollegeId' }
+      responses:
+        '200':
+          description: Programs
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ProgramItem' }
+    post:
+      tags: [Admin]
+      summary: Add a program (also loaded by the import)
+      operationId: createProgram
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/CollegeId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProgramInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramItem' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/users:
+    get:
+      tags: [Admin]
+      summary: Users and role assignments (staff; students are not listed)
+      operationId: listUsers
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { name: collegeId, in: query, schema: { type: integer } }
+        - { name: roleCode, in: query, schema: { $ref: '#/components/schemas/RoleCode' } }
+        - { name: status, in: query, schema: { type: string, enum: [ACTIVE, INACTIVE, INVITED, EXPIRED], default: ACTIVE } }
+        - { $ref: '#/components/parameters/Q' }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses:
+        '200':
+          description: Users
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/PageInfo' }
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/AdminUserItem' }
+    post:
+      tags: [Admin]
+      summary: Create (invite) a staff user without a role yet
+      operationId: createUser
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateUserRequest' }
+      responses:
+        '201':
+          description: Created with status `INVITED`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminUserItem' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /admin/users/{userId}/assignments:
+    post:
+      tags: [Admin]
+      summary: Assign a role and scope to a user
+      description: |
+        The response includes `resultingPermissions` (a preview of what the role allows and does not allow).
+        Scope rules: `GLOBAL` only for `ROLE_SYSTEM_ADMIN`; `COLLEGE` for `ROLE_COLLEGE_ADMIN`; `OFFICE` for office
+        roles with a college office; `CROSS_COLLEGE` for an office whose `scope_type` is `CROSS_COLLEGE`.
+        A College Administrator is never combined with a Registrar Officer role (FR-042); one active College
+        Administrator per college (FR-010).
+      operationId: assignRole
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/UserId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssignmentInput' }
+            example: { roleCode: ROLE_LIBRARY_OFFICER, scopeType: OFFICE, collegeId: 1, officeId: 12, validFrom: '2026-12-10', validUntil: '2027-08-31' }
+      responses:
+        '201':
+          description: Assigned (audited)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentResult' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /admin/assignments/{assignmentId}:
+    patch:
+      tags: [Admin]
+      summary: Edit the dates or status of an assignment
+      operationId: updateAssignment
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { name: assignmentId, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                validFrom: { type: string, format: date }
+                validUntil: { type: string, format: date, nullable: true }
+                status: { type: string, enum: [ACTIVE, INACTIVE] }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Assignment' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/users/{userId}/deactivate:
+    post:
+      tags: [Admin]
+      summary: Deactivate an account
+      description: The user can no longer sign in or act. Earlier approvals and history stay unchanged. Reason mandatory and written to the audit log (FR-005).
+      operationId: deactivateUser
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/UserId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReasonBody' }
+      responses:
+        '200':
+          description: Deactivated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminUserItem' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /admin/roles:
+    get:
+      tags: [Admin]
+      summary: Roles and permissions matrix (read-only in the pilot)
+      description: Built from `role_permission`. The matrix editor (SA-10) is post-pilot, so there is no write endpoint.
+      operationId: getRoleMatrix
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      responses:
+        '200':
+          description: Matrix
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoleMatrix' }
+  /admin/display-titles:
+    get:
+      tags: [Admin]
+      summary: Display titles per role with college overrides
+      operationId: listDisplayTitles
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      responses:
+        '200':
+          description: Titles
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/DisplayTitleItem' }
+    put:
+      tags: [Admin]
+      summary: Set a global title template or a college override
+      description: Droppable feature. Only the label changes; permissions, scope and history are untouched. Old actions keep the title in force at the time (`audit_log.actor_title`, FR-120).
+      operationId: setDisplayTitle
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DisplayTitleUpdate' }
+      responses:
+        '200':
+          description: Saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DisplayTitleItem' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /admin/form-types/{typeCode}:
+    get:
+      tags: [Admin]
+      summary: Form type configuration (fields, documents, payments read-only)
+      operationId: getFormTypeConfig
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/TypeCode' }
+      responses:
+        '200':
+          description: Configuration
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FormTypeDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Admin]
+      summary: Edit form type metadata (names, form number and its status, return limit)
+      description: An official form number is unique and never reused by another form (FR-049, `409 DUPLICATE_CODE`). Audited.
+      operationId: updateFormType
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/TypeCode' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FormTypeUpdate' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FormTypeDetail' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/workflows:
+    get:
+      tags: [Admin]
+      summary: Form workflows (one row per type)
+      operationId: listWorkflows
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      responses:
+        '200':
+          description: Active version and any draft per type
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/WorkflowListItem' }
+  /admin/workflows/{typeCode}:
+    get:
+      tags: [Admin]
+      summary: A type's active workflow, draft and version history
+      operationId: getWorkflow
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/TypeCode' }
+      responses:
+        '200':
+          description: Workflow versions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [typeCode, active, draft, versions]
+                properties:
+                  typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+                  active: { $ref: '#/components/schemas/WorkflowDetail' }
+                  draft: { $ref: '#/components/schemas/WorkflowDetail', nullable: true }
+                  versions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        workflowId: { type: integer }
+                        versionNo: { type: integer }
+                        status: { type: string, enum: [DRAFT, ACTIVE, RETIRED] }
+                        effectiveFrom: { type: string, format: date, nullable: true }
+                        changeNote: { type: string, nullable: true }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/workflows/{typeCode}/draft:
+    post:
+      tags: [Admin]
+      summary: Create a draft version copied from the active one
+      description: '`409 CONFLICT` when a draft already exists. Part of the workflow editor UI (droppable); without it, configuration changes are made by seed.'
+      operationId: createWorkflowDraft
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/TypeCode' }
+      responses:
+        '201':
+          description: Draft created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkflowDetail' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/workflow-versions/{workflowId}:
+    put:
+      tags: [Admin]
+      summary: Replace the stages, effective date and note of a draft
+      description: Only a `DRAFT` can be edited. The Registrar stage must stay last and locked (BR-015).
+      operationId: updateWorkflowDraft
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/WorkflowId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WorkflowDraftUpdate' }
+      responses:
+        '200':
+          description: Saved with fresh checks
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkflowDetail' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /admin/workflow-versions/{workflowId}/checks:
+    post:
+      tags: [Admin]
+      summary: Run the publish checks
+      description: |
+        Checks (code, severity): `REGISTRAR_LAST` (BLOCKING), `NO_MANDATORY_BYPASS` (BLOCKING, FR-033),
+        `CONDITIONAL_HAS_RULE` (BLOCKING), `OFFICE_TYPE_EXISTS` (BLOCKING), `COLLEGES_WITHOUT_OFFICE`
+        (WARNING: lists colleges that have no active office of a stage's office type, e.g. no Library officer).
+      operationId: checkWorkflowDraft
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/WorkflowId' }
+      responses:
+        '200':
+          description: Check results
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/WorkflowCheck' }
+  /admin/workflow-versions/{workflowId}/publish:
+    post:
+      tags: [Admin]
+      summary: Publish a draft
+      description: |
+        Fails with `409 WORKFLOW_INVALID` when a BLOCKING check fails. On success the draft becomes `ACTIVE`
+        from `effective_from`, the previous version becomes `RETIRED` when the new one takes effect. Requests
+        submitted on or after the effective date use the new version; requests already in progress keep their
+        version (decision accepted). Audited (`WORKFLOW_PUBLISHED`).
+      operationId: publishWorkflow
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { $ref: '#/components/parameters/WorkflowId' }
+      responses:
+        '200':
+          description: Published
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkflowDetail' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/cross-college-scopes:
+    get:
+      tags: [Admin]
+      summary: Cross-college office scope rules (Kennedy Library only in the pilot)
+      operationId: listCrossCollegeScopes
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      responses:
+        '200':
+          description: Rules
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/CrossCollegeScope' }
+    post:
+      tags: [Admin]
+      summary: Add a scope rule
+      description: The office must have `scope_type = CROSS_COLLEGE`. Only Kennedy Library has that in the pilot (DC-12).
+      operationId: createCrossCollegeScope
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CrossCollegeScopeInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CrossCollegeScope' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/cross-college-scopes/{scopeId}:
+    patch:
+      tags: [Admin]
+      summary: Edit or deactivate a scope rule
+      operationId: updateCrossCollegeScope
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { name: scopeId, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CrossCollegeScopeInput' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CrossCollegeScope' }
+  /admin/settings:
+    get:
+      tags: [Admin]
+      summary: Platform settings (general, uploads, session, deadlines, reminders, notifications)
+      operationId: getPlatformSettings
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      responses:
+        '200':
+          description: Settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlatformSettings' }
+    patch:
+      tags: [Admin]
+      summary: Update platform settings (partial)
+      description: A change applies to new records and is audited (FR-012). Reminder rows are per office type (DC-04).
+      operationId: updatePlatformSettings
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlatformSettingsUpdate' }
+      responses:
+        '200':
+          description: Updated settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlatformSettings' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /admin/imports:
+    get:
+      tags: [Admin]
+      summary: Import history
+      operationId: listImports
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      responses:
+        '200':
+          description: Batches
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ImportBatch' }
+    post:
+      tags: [Admin]
+      summary: Upload a CSV and get the validation preview (nothing is saved yet)
+      description: |
+        Multipart: `dataset` and a UTF-8 CSV `file`. Datasets and required columns:
+        COLLEGES `code,name_en,name_am,name_om,campus`;
+        DEPARTMENTS `college_code,name_en`;
+        PROGRAMS `college_code,department_name,name_en,level,modality,track`;
+        STUDENTS `student_number,full_name,email,college_code,program_name,level,modality,department_name,is_foreign,year_class,semester,graduation_date,photo_file`
+        (`department_name`, `year_class`, `semester`, `graduation_date`, `photo_file` optional; `is_foreign` is `true` or `false`).
+        Validation per row: email lower case and ending `@aau.edu.et` ("Domain not allowed"), unique
+        `student_number` ("Duplicate ID"), college, program and department exist, level and modality valid.
+      operationId: uploadImport
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [dataset, file]
+              properties:
+                dataset: { type: string, enum: [COLLEGES, DEPARTMENTS, PROGRAMS, STUDENTS] }
+                file: { type: string, format: binary }
+      responses:
+        '201':
+          description: Batch with preview (first 50 rows) and all row errors; status `VALIDATED`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ImportBatch' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /admin/imports/{batchId}:
+    get:
+      tags: [Admin]
+      summary: One import batch
+      operationId: getImport
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { name: batchId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200':
+          description: Batch
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ImportBatch' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/imports/{batchId}/commit:
+    post:
+      tags: [Admin]
+      summary: Import the valid rows
+      description: |
+        Imports only valid rows in one transaction (invalid rows are skipped and stay listed). STUDENTS creates
+        `user_account` (status `ACTIVE`, no password, role `ROLE_STUDENT` assignment) and `student_profile`.
+        Re-importing an existing `student_number` is a validation error, not an update. Audited.
+      operationId: commitImport
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { name: batchId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200':
+          description: Imported
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ImportBatch' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/audit:
+    get:
+      tags: [Admin]
+      summary: Audit log, all colleges
+      description: Read-only, append-only (BR-068). The College Administrator's own-college view is `/college/audit`.
+      operationId: listAudit
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 10
+      parameters:
+        - { name: collegeId, in: query, schema: { type: integer } }
+        - { name: action, in: query, schema: { type: string } }
+        - { $ref: '#/components/parameters/Q' }
+        - { $ref: '#/components/parameters/Period' }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses:
+        '200':
+          description: Audit entries
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/PageInfo' }
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/AuditItem' }
+
+  # ===================================================================== DEV
+  /dev/jobs/run:
+    post:
+      tags: [Dev]
+      summary: Run the scheduler job once (reminders, overdue marking, email retries)
+      description: |
+        Same function the scheduler calls every minute. Registered only when `DEV_LOGIN_ENABLED=true` and
+        `NODE_ENV` is not `production`; otherwise `404`. Used by tests and the demo script to show an overdue task.
+        `asOf` moves the job's notion of "now" forward for the run only; data is not changed except by the job itself.
+      operationId: runJobsOnce
+      x-roles: [ROLE_SYSTEM_ADMIN]
+      x-phase: 11
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                asOf: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Counts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [remindersSent, markedOverdue, emailsRetried]
+                properties:
+                  remindersSent: { type: integer }
+                  markedOverdue: { type: integer }
+                  emailsRetried: { type: integer }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+# ======================================================================= COMPONENTS
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: aau_session
+      description: httpOnly JWT cookie set by `POST /auth/google` (or `/auth/dev-login` in development).
+
+  parameters:
+    Page: { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+    PageSize: { name: pageSize, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+    Q: { name: q, in: query, description: 'Free-text search (reference, form number, student name or number, officer name or email, as the list defines)', schema: { type: string, maxLength: 100 } }
+    Period:
+      name: period
+      in: query
+      schema: { type: string, enum: [THIS_SEMESTER, LAST_30_DAYS, LAST_7_DAYS, ALL], default: THIS_SEMESTER }
+    TypeCode: { name: typeCode, in: path, required: true, schema: { $ref: '#/components/schemas/FormTypeCode' } }
+    RequestId: { name: requestId, in: path, required: true, schema: { type: integer } }
+    FileId: { name: fileId, in: path, required: true, schema: { type: integer } }
+    PaymentCode: { name: paymentCode, in: path, required: true, schema: { $ref: '#/components/schemas/PaymentCode' } }
+    TaskId: { name: taskId, in: path, required: true, schema: { type: integer } }
+    OfficeId: { name: officeId, in: path, required: true, schema: { type: integer } }
+    UserId: { name: userId, in: path, required: true, schema: { type: integer } }
+    CollegeId: { name: collegeId, in: path, required: true, schema: { type: integer } }
+    WorkflowId: { name: workflowId, in: path, required: true, schema: { type: integer } }
+
+  responses:
+    Unauthorized:
+      description: Not signed in, or the 30-minute session ended (`UNAUTHENTICATED` or `SESSION_EXPIRED`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: SESSION_EXPIRED, message: Your session ended after 30 minutes of inactivity., details: [] } }
+    NotFound:
+      description: Does not exist, or is outside the caller's scope
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: NOT_FOUND, message: Not found., details: [] } }
+    Conflict:
+      description: The action is not allowed in the current state (see the error code in the operation text)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: OPEN_REQUEST_EXISTS, message: You already have an open request of this type., details: [ { field: requestId, message: '501' } ] } }
+    Unprocessable:
+      description: Validation failed; `details` lists one entry per field
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: VALIDATION_FAILED, message: Some fields need your attention., details: [ { field: last_class_date, message: Required. Choose the last day you attended class. } ] } }
+    TooManyRequests:
+      description: Rate limit exceeded (`RATE_LIMITED`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PayloadTooLarge:
+      description: File larger than `upload.max_mb` (`FILE_TOO_LARGE`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    UnsupportedMedia:
+      description: File type not in `upload.allowed_mime` (`UNSUPPORTED_FILE_TYPE`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    # ------------------------------------------------------------- enums
+    RequestStatus: { type: string, enum: [DRAFT, IN_REVIEW, RETURNED, COMPLETED, CANCELLED] }
+    TaskStatus: { type: string, enum: [WAITING, PENDING, APPROVED, RETURNED, SKIPPED, CANCELLED] }
+    TaskDisplayState:
+      type: string
+      description: Derived for display. OVERDUE = PENDING with overdue_at set; RESUBMITTED = PENDING with round_no greater than 1. Never stored.
+      enum: [WAITING, PENDING, OVERDUE, RESUBMITTED, APPROVED, RETURNED, SKIPPED, CANCELLED]
+    RouteDotState:
+      type: string
+      description: Student-facing step state. WAITING maps to NOT_STARTED and SKIPPED to NOT_APPLICABLE (DC-07, DC-18).
+      enum: [APPROVED, PENDING, RETURNED, NOT_STARTED, NOT_APPLICABLE]
+    PaymentCode: { type: string, enum: [WOREDA_POLICE, ID_REPLACEMENT] }
+    PaymentStatus: { type: string, enum: [AWAITING_EVIDENCE, SUBMITTED, VERIFIED, RETURNED] }
+    FormTypeCode: { type: string, enum: [UNDERGRADUATE, EVENING, GRADUATE, LOST_ID] }
+    Level: { type: string, enum: [UNDERGRADUATE, GRADUATE] }
+    Modality: { type: string, enum: [REGULAR, EVENING] }
+    ScopeType: { type: string, enum: [GLOBAL, COLLEGE, OFFICE, CROSS_COLLEGE] }
+    FormNoStatus: { type: string, enum: [CONFIRMED, TO_CONFIRM, NONE] }
+    RoleCode:
+      type: string
+      enum:
+        - ROLE_STUDENT
+        - ROLE_DEPARTMENT_OFFICER
+        - ROLE_FACULTY_ADVISOR
+        - ROLE_ASSOCIATE_DEAN
+        - ROLE_LIBRARY_OFFICER
+        - ROLE_STUDENT_SERVICES_OFFICER
+        - ROLE_STUDENT_BUSINESS_AFFAIRS_OFFICER
+        - ROLE_FINANCE_OFFICER
+        - ROLE_BOOKSTORE_OFFICER
+        - ROLE_PROPERTY_OFFICER
+        - ROLE_CAMPUS_POLICE_OFFICER
+        - ROLE_REGISTRAR_OFFICER
+        - ROLE_COLLEGE_ADMIN
+        - ROLE_SYSTEM_ADMIN
+        - ROLE_KENNEDY_LIBRARY_ADMIN
+        - ROLE_CENTRAL_RECORDS
+    OfficeTypeCode:
+      type: string
+      enum: [DEPARTMENT, FACULTY_ADVISOR, ASSOCIATE_DEAN, LIBRARY, STUDENT_SERVICES, STUDENT_BUSINESS_AFFAIRS, FINANCIAL_SERVICES, FINANCIAL_INFORMATION_CENTER, BOOKSTORE, PROPERTY_STORES, CAMPUS_POLICE, REGISTRAR]
+    TaskTab: { type: string, enum: [PENDING, OVERDUE, RESUBMITTED, RETURNED, DECIDED, WAITING, PAYMENT_2] }
+    Tone: { type: string, enum: [info, success, warning, danger, neutral, central] }
+
+    # ------------------------------------------------------------- common
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, details]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            details:
+              type: array
+              items:
+                type: object
+                properties:
+                  field: { type: string }
+                  message: { type: string }
+    PageInfo:
+      type: object
+      required: [page, pageSize, total]
+      properties:
+        page: { type: integer }
+        pageSize: { type: integer }
+        total: { type: integer }
+    ReasonBody:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 500 }
+    Kpi:
+      type: object
+      required: [key, label, value, tone]
+      properties:
+        key: { type: string }
+        label: { type: string }
+        value: { type: number }
+        note: { type: string, nullable: true }
+        tone: { $ref: '#/components/schemas/Tone' }
+    CollegeRef:
+      type: object
+      required: [collegeId, code, name, campus]
+      properties:
+        collegeId: { type: integer }
+        code: { type: string }
+        name: { type: string }
+        campus: { type: string }
+    Assignment:
+      type: object
+      required: [assignmentId, roleCode, roleTitle, scopeType, validFrom, status]
+      properties:
+        assignmentId: { type: integer }
+        roleCode: { $ref: '#/components/schemas/RoleCode' }
+        roleTitle: { type: string, description: Display title in force for the user's college }
+        scopeType: { $ref: '#/components/schemas/ScopeType' }
+        collegeId: { type: integer, nullable: true }
+        collegeCode: { type: string, nullable: true }
+        officeId: { type: integer, nullable: true }
+        officeTitle: { type: string, nullable: true }
+        validFrom: { type: string, format: date }
+        validUntil: { type: string, format: date, nullable: true }
+        status: { type: string, enum: [ACTIVE, INACTIVE] }
+
+    # ------------------------------------------------------------- auth, profile
+    SessionUser:
+      type: object
+      required: [userId, fullName, email, language, primaryRoleCode, homePath, headerChip, assignments, unreadNotifications, sessionExpiresAt]
+      properties:
+        userId: { type: integer }
+        fullName: { type: string }
+        email: { type: string, format: email }
+        language: { type: string, enum: [en, am, om] }
+        photoUrl: { type: string, nullable: true }
+        primaryRoleCode: { $ref: '#/components/schemas/RoleCode' }
+        homePath:
+          type: string
+          description: 'Frontend route to land on after sign-in: /student, /office, /college or /admin'
+        headerChip: { type: string, description: 'Context chip text, for example "College of Natural and Computational Sciences · Student"' }
+        assignments:
+          type: array
+          items: { $ref: '#/components/schemas/Assignment' }
+        college: { allOf: [ { $ref: '#/components/schemas/CollegeRef' } ], nullable: true }
+        office:
+          type: object
+          nullable: true
+          properties:
+            officeId: { type: integer }
+            title: { type: string }
+            officeTypeCode: { $ref: '#/components/schemas/OfficeTypeCode' }
+            scopeType: { type: string, enum: [COLLEGE, CROSS_COLLEGE] }
+        student:
+          type: object
+          nullable: true
+          properties:
+            studentNumber: { type: string }
+            level: { $ref: '#/components/schemas/Level' }
+            modality: { $ref: '#/components/schemas/Modality' }
+            isForeign: { type: boolean }
+        unreadNotifications: { type: integer }
+        sessionExpiresAt: { type: string, format: date-time }
+    Profile:
+      type: object
+      required: [userId, fullName, email, lockedFields, settings]
+      properties:
+        userId: { type: integer }
+        fullName: { type: string }
+        email: { type: string }
+        photoUrl: { type: string, nullable: true }
+        canUploadPhoto: { type: boolean, description: 'True for staff; false for students' }
+        lockedFields:
+          type: array
+          description: Read-only university record or assignment values, already labelled
+          items:
+            type: object
+            required: [key, label, value]
+            properties:
+              key: { type: string }
+              label: { type: string }
+              value: { type: string }
+        settings: { $ref: '#/components/schemas/ProfileUpdate' }
+        lastSignInAt: { type: string, format: date-time, nullable: true }
+    ProfileUpdate:
+      type: object
+      properties:
+        phone: { type: string, nullable: true, maxLength: 30 }
+        language: { type: string, enum: [en, am, om] }
+        notifyInApp: { type: boolean }
+        notifyEmail: { type: boolean }
+        digestMode: { type: string, enum: [NONE, DAILY] }
+        digestTime: { type: string, nullable: true, example: '08:00' }
+
+    # ------------------------------------------------------------- notifications, announcements, lookups
+    Notification:
+      type: object
+      required: [notificationId, type, title, createdAt]
+      properties:
+        notificationId: { type: integer }
+        type:
+          type: string
+          enum: [NEW_TASK, RESUBMITTED, REMINDER, OVERDUE_ESCALATION, DECISION, RETURNED, COMPLETED, PAYMENT_REQUIRED, PAYMENT_RESULT, ANNOUNCEMENT, ACCOUNT_EXPIRING, SYSTEM]
+        title: { type: string }
+        body: { type: string, nullable: true }
+        linkPath: { type: string, nullable: true }
+        readAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+    AnnouncementItem:
+      type: object
+      required: [announcementId, scope, category, title, body, publishedAt, isPinned, isRead]
+      properties:
+        announcementId: { type: integer }
+        scope: { type: string, enum: [UNIVERSITY, COLLEGE] }
+        category: { type: string, enum: [NOTICE, DEADLINE] }
+        title: { type: string }
+        body: { type: string }
+        publishedAt: { type: string, format: date-time }
+        isPinned: { type: boolean }
+        collegeName: { type: string, nullable: true }
+        isRead: { type: boolean }
+    OfficeTypeItem:
+      type: object
+      required: [officeTypeCode, title, defaultRoleCode, isDepartmentScoped]
+      properties:
+        officeTypeCode: { $ref: '#/components/schemas/OfficeTypeCode' }
+        title: { type: string }
+        defaultRoleCode: { $ref: '#/components/schemas/RoleCode' }
+        isDepartmentScoped: { type: boolean }
+    ReasonCategory:
+      type: object
+      required: [categoryId, code, label]
+      properties:
+        categoryId: { type: integer }
+        code: { type: string }
+        label: { type: string }
+    CorrectItem:
+      type: object
+      required: [itemId, itemKey, label, target]
+      properties:
+        itemId: { type: integer }
+        itemKey: { type: string }
+        label: { type: string }
+        target: { type: string, enum: [FIELD_GROUP, DOCUMENT, PAYMENT_FILE, PAYMENT_FIELDS, OBLIGATION] }
+
+    # ------------------------------------------------------------- forms and requests (student)
+    FormSummary:
+      type: object
+      required: [typeCode, refCode, name, formNoStatus, formNoLabel, officeCount, suggested]
+      properties:
+        typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+        refCode: { type: string, enum: [UG, EV, GR, LI] }
+        name: { type: string }
+        officialFormNo: { type: string, nullable: true }
+        formNoStatus: { $ref: '#/components/schemas/FormNoStatus' }
+        formNoLabel:
+          type: string
+          description: 'One display label per status (DC-06): the number, the number followed by "(to confirm)", or "No printed form number"'
+        officeCount: { type: integer, description: Number of stages that apply to this student }
+        purpose: { type: string, nullable: true }
+        deadlineText: { type: string, nullable: true, description: Built from return_limit_days; null when the type has no deadline }
+        recordNote: { type: string, nullable: true }
+        suggested: { type: boolean }
+        openRequestId: { type: integer, nullable: true }
+    StudentRecord:
+      type: object
+      required: [userId, studentNumber, fullName, email, college, modality, level, isForeign]
+      properties:
+        userId: { type: integer }
+        studentNumber: { type: string }
+        fullName: { type: string }
+        email: { type: string }
+        college: { $ref: '#/components/schemas/CollegeRef' }
+        program: { type: string }
+        department: { type: string, nullable: true }
+        modality: { $ref: '#/components/schemas/Modality' }
+        level: { $ref: '#/components/schemas/Level' }
+        isForeign: { type: boolean }
+        yearClass: { type: integer, nullable: true }
+        semester: { type: integer, nullable: true }
+        graduationDate: { type: string, format: date, nullable: true }
+        photoUrl: { type: string, nullable: true }
+    FieldDefinition:
+      type: object
+      required: [fieldKey, section, sortOrder, label, inputType, source, isRequired, showInReview]
+      properties:
+        fieldKey: { type: string }
+        section: { type: string, enum: [PART_I, PART_II] }
+        sortOrder: { type: integer }
+        label: { type: string }
+        inputType: { type: string, enum: [TEXT, TEXTAREA, DATE, SELECT, CHIPS, CHECKBOX, NUMBER] }
+        source: { type: string, enum: [RECORD, INPUT], description: RECORD values are shown locked and filled by the server }
+        recordAttribute: { type: string, nullable: true }
+        options:
+          type: array
+          nullable: true
+          items:
+            type: object
+            required: [value, label]
+            properties:
+              value: { type: string }
+              label: { type: string }
+        isRequired: { type: boolean }
+        requiredWhen:
+          type: object
+          nullable: true
+          properties:
+            field: { type: string }
+            equals: { type: string }
+        maxLength: { type: integer, nullable: true }
+        showInReview: { type: boolean }
+        help: { type: string, nullable: true }
+    DocumentRequirement:
+      type: object
+      required: [requirementKey, label, isRequired]
+      properties:
+        requirementKey: { type: string }
+        label: { type: string }
+        isRequired: { type: boolean }
+    PaymentTypeDef:
+      type: object
+      required: [paymentCode, label, collectWhen, evidenceFields, isRequired]
+      properties:
+        paymentCode: { $ref: '#/components/schemas/PaymentCode' }
+        label: { type: string }
+        collectWhen: { type: string, enum: [AT_SUBMISSION, WHEN_STAGE_REACHED] }
+        evidenceFields:
+          type: array
+          items: { type: string }
+        isRequired: { type: boolean }
+        verifiedBy: { type: string, description: Display title of the office that verifies }
+        hint: { type: string, nullable: true }
+    RouteStep:
+      type: object
+      required: [sequenceNo, officeTitle, applies, state]
+      properties:
+        sequenceNo: { type: integer }
+        officeTitle: { type: string }
+        roleTitle: { type: string, nullable: true }
+        applies: { type: boolean }
+        conditionLabel: { type: string, nullable: true, description: 'For example "Foreign students only"' }
+        state: { $ref: '#/components/schemas/RouteDotState' }
+        taskId: { type: integer, nullable: true }
+        decidedAt: { type: string, format: date-time, nullable: true }
+        isCrossCollege: { type: boolean }
+        approverName: { type: string, nullable: true, description: Present for APPROVED steps (shown on the Completion Record and supervisor views) }
+    FormDefinition:
+      type: object
+      required: [form, student, fields, documents, payments, route]
+      properties:
+        form: { $ref: '#/components/schemas/FormSummary' }
+        student: { $ref: '#/components/schemas/StudentRecord' }
+        fields:
+          type: array
+          items: { $ref: '#/components/schemas/FieldDefinition' }
+        documents:
+          type: array
+          items: { $ref: '#/components/schemas/DocumentRequirement' }
+        payments:
+          type: array
+          items: { $ref: '#/components/schemas/PaymentTypeDef' }
+        route:
+          type: array
+          items: { $ref: '#/components/schemas/RouteStep' }
+        returnLimitDays: { type: integer, nullable: true }
+        withdrawalDeadline: { type: string, format: date, nullable: true }
+    RequestSummary:
+      type: object
+      required: [requestId, typeCode, formName, status, updatedAt]
+      properties:
+        requestId: { type: integer }
+        referenceNo: { type: string, nullable: true, description: Null while DRAFT }
+        typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+        formName: { type: string }
+        status: { $ref: '#/components/schemas/RequestStatus' }
+        currentOfficeTitle: { type: string, nullable: true }
+        returnedByOfficeTitle: { type: string, nullable: true }
+        submittedAt: { type: string, format: date-time, nullable: true }
+        updatedAt: { type: string, format: date-time }
+        routeDots:
+          type: array
+          items: { $ref: '#/components/schemas/RouteDotState' }
+        primaryAction: { type: string, enum: [VIEW, CORRECT, DOWNLOAD_PDF, CONTINUE, PAY], description: Button the list row shows }
+    FileInfo:
+      type: object
+      required: [fileId, originalName, mimeType, sizeBytes, versionNo, uploadedAt, isCurrent, url]
+      properties:
+        fileId: { type: integer }
+        originalName: { type: string }
+        mimeType: { type: string }
+        sizeBytes: { type: integer }
+        versionNo: { type: integer }
+        requirementKey: { type: string, nullable: true }
+        uploadedAt: { type: string, format: date-time }
+        isCurrent: { type: boolean }
+        url: { type: string, example: /api/v1/files/901 }
+    PaymentView:
+      type: object
+      required: [paymentCode, label, status, canSubmitEvidence]
+      properties:
+        paymentCode: { $ref: '#/components/schemas/PaymentCode' }
+        label: { type: string }
+        status: { $ref: '#/components/schemas/PaymentStatus' }
+        receiptNo: { type: string, nullable: true }
+        receiptDate: { type: string, format: date, nullable: true }
+        station: { type: string, nullable: true }
+        transactionId: { type: string, nullable: true }
+        paymentDate: { type: string, format: date, nullable: true }
+        amountEntered: { type: number, nullable: true }
+        expectedAmount: { type: number, nullable: true, description: 'From configuration (lost_id.fee_amount); never hard-coded' }
+        expectedAccount: { type: string, nullable: true }
+        instructions: { type: string, nullable: true }
+        files:
+          type: array
+          items: { $ref: '#/components/schemas/FileInfo' }
+        returnReason: { type: string, nullable: true }
+        canSubmitEvidence: { type: boolean }
+    HistoryEvent:
+      type: object
+      required: [historyId, eventType, createdAt]
+      properties:
+        historyId: { type: integer }
+        eventType:
+          type: string
+          enum: [SUBMITTED, TASK_ASSIGNED, APPROVED, RETURNED, RESUBMITTED, REMINDER_SENT, MARKED_OVERDUE, REASSIGNED, PAYMENT_SUBMITTED, PAYMENT_VERIFIED, PAYMENT_RETURNED, COMPLETED, FILED, CANCELLED]
+        officeTitle: { type: string, nullable: true }
+        actorName: { type: string, nullable: true, description: Null for system events }
+        detail: { type: object, nullable: true, additionalProperties: true }
+        createdAt: { type: string, format: date-time }
+    ReturnInfo:
+      type: object
+      required: [officeTitle, reason, returnedAt, correctItems]
+      properties:
+        officeTitle: { type: string }
+        reason: { type: string, description: Shown exactly as the officer wrote it }
+        reasonCategory: { type: string, nullable: true }
+        returnedAt: { type: string, format: date-time }
+        roundNo: { type: integer }
+        correctItems:
+          type: array
+          items: { $ref: '#/components/schemas/CorrectItem' }
+    RequestDetail:
+      type: object
+      required: [requestId, typeCode, formName, status, fieldData, route, actions]
+      properties:
+        requestId: { type: integer }
+        referenceNo: { type: string, nullable: true }
+        typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+        formName: { type: string }
+        officialFormNo: { type: string, nullable: true }
+        formNoLabel: { type: string }
+        status: { $ref: '#/components/schemas/RequestStatus' }
+        submittedAt: { type: string, format: date-time, nullable: true }
+        updatedAt: { type: string, format: date-time }
+        returnLimitDate: { type: string, format: date, nullable: true }
+        fieldData: { type: object, additionalProperties: true, description: Values keyed by fieldKey (record-sourced values included) }
+        fields:
+          type: array
+          items: { $ref: '#/components/schemas/FieldDefinition' }
+        documents:
+          type: array
+          items: { $ref: '#/components/schemas/FileInfo' }
+        payments:
+          type: array
+          items: { $ref: '#/components/schemas/PaymentView' }
+        route:
+          type: array
+          items: { $ref: '#/components/schemas/RouteStep' }
+        nextStep: { type: string, nullable: true, description: 'From workflow_stage.student_hint_en of the pending stage, for example "College Library Office is checking your borrowed books."' }
+        returnInfo: { allOf: [ { $ref: '#/components/schemas/ReturnInfo' } ], nullable: true }
+        completion:
+          type: object
+          properties:
+            available: { type: boolean }
+            documentId: { type: integer, nullable: true }
+        actions:
+          type: object
+          required: [canEdit, canSubmit, canDiscard, canCancel, canResubmit]
+          properties:
+            canEdit: { type: boolean }
+            canSubmit: { type: boolean }
+            canDiscard: { type: boolean }
+            canCancel: { type: boolean }
+            canResubmit: { type: boolean }
+            openPayment: { allOf: [ { $ref: '#/components/schemas/PaymentCode' } ], nullable: true, description: Payment that needs evidence from the student now (action card) }
+        history:
+          type: array
+          items: { $ref: '#/components/schemas/HistoryEvent' }
+    StudentDashboard:
+      type: object
+      required: [kpis, announcements, forms]
+      properties:
+        deadlineReminder:
+          type: object
+          nullable: true
+          properties:
+            text: { type: string }
+            returnLimitDate: { type: string, format: date, nullable: true }
+        kpis:
+          type: object
+          properties:
+            activeRequests: { type: object, properties: { count: { type: integer }, label: { type: string, nullable: true } } }
+            pendingAt: { type: object, nullable: true, properties: { officeTitle: { type: string }, since: { type: string, format: date-time } } }
+            approvedOffices: { type: object, properties: { approved: { type: integer }, total: { type: integer }, names: { type: array, items: { type: string } } } }
+            unreadNotices: { type: integer }
+        currentRequest:
+          type: object
+          nullable: true
+          properties:
+            requestId: { type: integer }
+            referenceNo: { type: string }
+            typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+            status: { $ref: '#/components/schemas/RequestStatus' }
+            route:
+              type: array
+              items: { $ref: '#/components/schemas/RouteStep' }
+        announcements:
+          type: array
+          items: { $ref: '#/components/schemas/AnnouncementItem' }
+        forms:
+          type: array
+          items: { $ref: '#/components/schemas/FormSummary' }
+    CompletionRecord:
+      type: object
+      required: [requestId, referenceNo, formName, formNoLabel, studentName, completedAt, approvals, verifyUrl, pdfUrl]
+      properties:
+        requestId: { type: integer }
+        referenceNo: { type: string }
+        formName: { type: string }
+        formNoLabel: { type: string }
+        studentName: { type: string }
+        completedAt: { type: string, format: date-time }
+        approvals:
+          type: array
+          items: { $ref: '#/components/schemas/ApprovalMark' }
+        hashShort: { type: string, description: First 12 characters of the SHA-256 }
+        templateVersion: { type: string }
+        verifyUrl: { type: string, example: 'https://clearance.example.aau.edu.et/verify/Qw3r9xT2k' }
+        pdfUrl: { type: string }
+    ApprovalMark:
+      type: object
+      required: [officeTitle, approverName, decidedAt]
+      properties:
+        officeTitle: { type: string }
+        approverName: { type: string, description: 'Full name; never initials (DC-22)' }
+        decidedAt: { type: string, format: date-time }
+    GateView:
+      type: object
+      required: [student, referenceNo, status, route, notice]
+      properties:
+        student:
+          type: object
+          properties:
+            fullName: { type: string }
+            studentNumber: { type: string }
+            collegeCode: { type: string }
+            yearLabel: { type: string, nullable: true }
+            photoUrl: { type: string, nullable: true }
+        referenceNo: { type: string }
+        status: { $ref: '#/components/schemas/RequestStatus' }
+        route:
+          type: array
+          items:
+            type: object
+            properties:
+              sequenceNo: { type: integer }
+              officeTitle: { type: string }
+              state: { $ref: '#/components/schemas/RouteDotState' }
+        policeReceipt:
+          type: object
+          nullable: true
+          properties:
+            receiptNo: { type: string }
+            receiptDate: { type: string, format: date }
+        notice: { type: string }
+    VerifyResult:
+      type: object
+      required: [valid, integrity]
+      properties:
+        valid: { type: boolean }
+        integrity: { type: string, enum: [HASH_OK, HASH_MISMATCH] }
+        referenceNo: { type: string }
+        formName: { type: string }
+        formNoLabel: { type: string }
+        studentName: { type: string }
+        completedAt: { type: string, format: date-time }
+        approvals:
+          type: array
+          items: { $ref: '#/components/schemas/ApprovalMark' }
+
+    # ------------------------------------------------------------- office
+    OfficeDashboard:
+      type: object
+      required: [kpis, tasks, scope, announcements]
+      properties:
+        kpis:
+          type: array
+          items: { $ref: '#/components/schemas/Kpi' }
+        overdueBanner:
+          type: object
+          nullable: true
+          properties:
+            overdueCount: { type: integer }
+            text: { type: string }
+        tasks:
+          type: array
+          items: { $ref: '#/components/schemas/TaskListItem' }
+        scope:
+          type: object
+          properties:
+            officeTitle: { type: string }
+            collegeName: { type: string, nullable: true }
+            forms:
+              type: array
+              items: { type: string }
+            roleTitle: { type: string }
+        announcements:
+          type: array
+          items: { $ref: '#/components/schemas/AnnouncementItem' }
+    TaskTabCounts:
+      type: object
+      properties:
+        PENDING: { type: integer }
+        OVERDUE: { type: integer }
+        RESUBMITTED: { type: integer }
+        RETURNED: { type: integer }
+        DECIDED: { type: integer }
+        WAITING: { type: integer }
+        PAYMENT_2: { type: integer }
+    TaskListItem:
+      type: object
+      required: [taskId, requestId, referenceNo, studentName, studentNumber, typeCode, formName, receivedAt, displayState]
+      properties:
+        taskId: { type: integer }
+        requestId: { type: integer }
+        referenceNo: { type: string }
+        studentName: { type: string }
+        studentNumber: { type: string }
+        typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+        formName: { type: string }
+        owningCollege: { type: string, description: College code }
+        scopeTag: { type: string, nullable: true, enum: [LOCAL, CROSS_COLLEGE], description: Kennedy Library only }
+        receivedAt: { type: string, format: date-time }
+        waitingSeconds: { type: integer }
+        waitingLabel: { type: string, example: 3 d }
+        displayState: { $ref: '#/components/schemas/TaskDisplayState' }
+        earlierOffices:
+          type: object
+          properties:
+            approved: { type: integer }
+            total: { type: integer }
+        officeTitle: { type: string }
+    ChecklistItem:
+      type: object
+      required: [checklistItemId, label, isOptional, isChecked]
+      properties:
+        checklistItemId: { type: integer }
+        label: { type: string }
+        isOptional: { type: boolean }
+        isChecked: { type: boolean }
+    ChecklistAnswer:
+      type: object
+      required: [checklistItemId, isChecked]
+      properties:
+        checklistItemId: { type: integer }
+        isChecked: { type: boolean }
+    TaskReview:
+      type: object
+      required: [task, request, requestInfo, documents, checklist, route, actions]
+      properties:
+        task:
+          type: object
+          required: [taskId, taskStatus, displayState, officeTitle, roundNo, receivedAt]
+          properties:
+            taskId: { type: integer }
+            taskStatus: { $ref: '#/components/schemas/TaskStatus' }
+            displayState: { $ref: '#/components/schemas/TaskDisplayState' }
+            officeTitle: { type: string }
+            roundNo: { type: integer }
+            receivedAt: { type: string, format: date-time }
+            waitingLabel: { type: string }
+            isCrossCollege: { type: boolean }
+        request:
+          type: object
+          properties:
+            requestId: { type: integer }
+            referenceNo: { type: string }
+            typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+            formName: { type: string }
+            formNoLabel: { type: string }
+            owningCollegeName: { type: string }
+            submittedAt: { type: string, format: date-time }
+        requestInfo:
+          type: array
+          description: Only the fields listed in the stage's visible_fields, already labelled
+          items:
+            type: object
+            required: [fieldKey, label, value]
+            properties:
+              fieldKey: { type: string }
+              label: { type: string }
+              value: { type: string, nullable: true }
+        resubmission:
+          type: object
+          nullable: true
+          description: Present when roundNo is greater than 1
+          properties:
+            explanation: { type: string, nullable: true }
+            resubmittedAt: { type: string, format: date-time }
+            previousReason: { type: string }
+        documents:
+          type: array
+          items: { $ref: '#/components/schemas/FileInfo' }
+        checklist:
+          type: array
+          items: { $ref: '#/components/schemas/ChecklistItem' }
+        route:
+          type: array
+          description: Status of every office, never their notes (BR-030)
+          items: { $ref: '#/components/schemas/RouteStep' }
+        history:
+          type: array
+          items: { $ref: '#/components/schemas/HistoryEvent' }
+        payments:
+          type: array
+          items: { $ref: '#/components/schemas/PaymentView' }
+        crossCollegeNotice: { type: string, nullable: true, description: 'Kennedy Library cross-college tasks: "Request owned by <college>..."' }
+        actions:
+          type: object
+          required: [canApprove, canReturn]
+          properties:
+            canApprove: { type: boolean }
+            canReturn: { type: boolean }
+            blockedReason: { type: string, nullable: true }
+            requiresPaymentVerification: { allOf: [ { $ref: '#/components/schemas/PaymentCode' } ], nullable: true }
+            canViewStudentPhoto: { type: boolean }
+    ApproveRequest:
+      type: object
+      properties:
+        internalNote: { type: string, nullable: true, maxLength: 1000, description: Visible to the deciding office only }
+        checklist:
+          type: array
+          items: { $ref: '#/components/schemas/ChecklistAnswer' }
+    ReturnRequest:
+      type: object
+      required: [reasonCategoryId, reason, correctItemIds]
+      properties:
+        reasonCategoryId: { type: integer }
+        reason: { type: string, minLength: 1, maxLength: 500, description: Mandatory. Shown to the student exactly as written }
+        correctItemIds:
+          type: array
+          minItems: 1
+          items: { type: integer }
+        internalNote: { type: string, nullable: true, maxLength: 1000 }
+        checklist:
+          type: array
+          items: { $ref: '#/components/schemas/ChecklistAnswer' }
+    DecisionResult:
+      type: object
+      required: [decisionId, decisionType, taskId, requestId, requestStatus, completed, auditRef]
+      properties:
+        decisionId: { type: integer }
+        decisionType: { type: string, enum: [APPROVED, RETURNED] }
+        taskId: { type: integer }
+        requestId: { type: integer }
+        requestStatus: { $ref: '#/components/schemas/RequestStatus' }
+        nextOfficeTitle: { type: string, nullable: true }
+        nextTaskId: { type: integer, nullable: true }
+        completed: { type: boolean, description: True when this approval was the Registrar's and the request is now COMPLETED }
+        completionDocumentId: { type: integer, nullable: true }
+        auditRef: { type: string, example: AUD-2026-000231 }
+        notified:
+          type: object
+          properties:
+            student: { type: boolean }
+            nextOffice: { type: boolean }
+            collegeAdmin: { type: boolean }
+    MyDecision:
+      type: object
+      required: [decisionId, requestId, referenceNo, studentName, studentNumber, decidedAt, decisionType]
+      properties:
+        decisionId: { type: integer }
+        requestId: { type: integer }
+        referenceNo: { type: string }
+        studentName: { type: string }
+        studentNumber: { type: string }
+        decidedAt: { type: string, format: date-time }
+        decisionType: { type: string, enum: [APPROVED, RETURNED] }
+        reason: { type: string, nullable: true }
+    AccessLogItem:
+      type: object
+      required: [viewId, viewedAt, item, referenceNo, studentName]
+      properties:
+        viewId: { type: integer }
+        viewedAt: { type: string, format: date-time }
+        item: { type: string, enum: [STUDENT_PHOTO, IDENTITY_DATA, POLICE_RECEIPT, PAYMENT_RECEIPT] }
+        requestId: { type: integer }
+        referenceNo: { type: string }
+        studentName: { type: string }
+    RecordListItem:
+      type: object
+      required: [recordId, requestId, referenceNo, formNoLabel, studentName, studentNumber, typeCode, formName, completedAt, integrity, recordState]
+      properties:
+        recordId: { type: integer }
+        requestId: { type: integer }
+        referenceNo: { type: string }
+        formNoLabel: { type: string }
+        studentName: { type: string }
+        studentNumber: { type: string }
+        typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+        formName: { type: string }
+        completedAt: { type: string, format: date-time }
+        integrity: { type: string, enum: [HASH_OK, HASH_MISMATCH] }
+        recordState: { type: string, enum: [NEW, FILED] }
+    RecordDetail:
+      type: object
+      required: [record, approvalMarks, history, pdfUrl, verifyUrl]
+      properties:
+        record: { $ref: '#/components/schemas/RecordListItem' }
+        custody: { type: string, description: College name }
+        approvalMarks:
+          type: array
+          items: { $ref: '#/components/schemas/ApprovalMark' }
+        history:
+          type: array
+          items: { $ref: '#/components/schemas/HistoryEvent' }
+        pdfUrl: { type: string }
+        verifyUrl: { type: string }
+        canMarkFiled: { type: boolean }
+
+    # ------------------------------------------------------------- college administrator
+    CollegeDashboard:
+      type: object
+      required: [kpis, officePerformance, receivedFromRegistrar, announcements]
+      properties:
+        collegeName: { type: string }
+        campus: { type: string }
+        kpis:
+          type: array
+          items: { $ref: '#/components/schemas/Kpi' }
+        overdueBanner:
+          type: object
+          nullable: true
+          properties:
+            overdueCount: { type: integer }
+            text: { type: string }
+        officePerformance:
+          type: array
+          items:
+            type: object
+            required: [officeTitle, pending, avgTurnaroundDays, returned30d, loadRatio]
+            properties:
+              officeId: { type: integer, nullable: true }
+              officeTitle: { type: string }
+              pending: { type: integer }
+              avgTurnaroundDays: { type: number }
+              returned30d: { type: integer }
+              loadRatio: { type: number, minimum: 0, maximum: 1 }
+        receivedFromRegistrar:
+          type: array
+          description: Completed records not yet filed (record_state NEW)
+          items: { $ref: '#/components/schemas/RecordListItem' }
+        announcements:
+          type: array
+          items: { $ref: '#/components/schemas/AnnouncementItem' }
+    CollegeRequestItem:
+      type: object
+      required: [requestId, referenceNo, formNoLabel, studentName, studentNumber, typeCode, formName, status, routeDots]
+      properties:
+        requestId: { type: integer }
+        referenceNo: { type: string }
+        formNoLabel: { type: string }
+        studentName: { type: string }
+        studentNumber: { type: string }
+        typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+        formName: { type: string }
+        currentOfficeTitle: { type: string, nullable: true }
+        routeDots:
+          type: array
+          items: { $ref: '#/components/schemas/RouteDotState' }
+        waitingLabel: { type: string, nullable: true }
+        status: { $ref: '#/components/schemas/RequestStatus' }
+        displayState: { $ref: '#/components/schemas/TaskDisplayState' }
+    EscalationEntry:
+      type: object
+      required: [escalationId, taskId, kind, createdAt]
+      properties:
+        escalationId: { type: integer }
+        taskId: { type: integer }
+        kind: { type: string, enum: [REMINDER, MARKED_OVERDUE, ESCALATED, MANUAL_REMINDER, REASSIGNED] }
+        actorName: { type: string, nullable: true, description: Null for system }
+        note: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+    CollegeRequestDetail:
+      type: object
+      required: [request, requestInfo, route, escalationLog, history, actions]
+      properties:
+        request: { $ref: '#/components/schemas/CollegeRequestItem' }
+        requestInfo:
+          type: array
+          items:
+            type: object
+            properties:
+              label: { type: string }
+              value: { type: string, nullable: true }
+        route:
+          type: array
+          items:
+            allOf:
+              - { $ref: '#/components/schemas/RouteStep' }
+              - type: object
+                properties:
+                  assignedOfficerName: { type: string, nullable: true }
+                  waitedDays: { type: number, nullable: true }
+        escalationLog:
+          type: array
+          items: { $ref: '#/components/schemas/EscalationEntry' }
+        history:
+          type: array
+          items: { $ref: '#/components/schemas/HistoryEvent' }
+        actions:
+          type: object
+          properties:
+            canRemind: { type: boolean }
+            canReassign: { type: boolean }
+            pendingTaskId: { type: integer, nullable: true }
+            note: { type: string, nullable: true, description: 'For example "You cannot approve or return this task for the Library Office."' }
+    OverdueItem:
+      type: object
+      required: [taskId, requestId, referenceNo, studentName, typeCode, officeTitle, waitedDays, limitDays, remindersSent, canRemind, canReassign]
+      properties:
+        taskId: { type: integer }
+        requestId: { type: integer }
+        referenceNo: { type: string }
+        studentName: { type: string }
+        typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+        officeTitle: { type: string }
+        assignedOfficer:
+          type: object
+          nullable: true
+          properties:
+            userId: { type: integer }
+            fullName: { type: string }
+            status: { type: string, enum: [ACTIVE, INACTIVE, EXPIRED] }
+        waitedDays: { type: number }
+        limitDays: { type: number }
+        remindersSent: { type: integer }
+        canRemind: { type: boolean }
+        canReassign: { type: boolean }
+    OfficeListItem:
+      type: object
+      required: [officeId, title, officeTypeCode, officeTypeTitle, formsHandled, officerCount, status]
+      properties:
+        officeId: { type: integer }
+        title: { type: string }
+        officeTypeCode: { $ref: '#/components/schemas/OfficeTypeCode' }
+        officeTypeTitle: { type: string }
+        departmentName: { type: string, nullable: true }
+        formsHandled:
+          type: array
+          description: Derived from the active workflows and cross-college rules, read-only
+          items: { $ref: '#/components/schemas/FormTypeCode' }
+        officerCount: { type: integer }
+        status: { type: string, enum: [ACTIVE, INACTIVE] }
+    OfficeInput:
+      type: object
+      required: [officeTypeCode, titleEn, effectiveFrom]
+      properties:
+        officeTypeCode: { $ref: '#/components/schemas/OfficeTypeCode' }
+        departmentId: { type: integer, nullable: true, description: Required for department-scoped office types }
+        titleEn: { type: string, maxLength: 160 }
+        titleAm: { type: string, nullable: true }
+        titleOm: { type: string, nullable: true }
+        effectiveFrom: { type: string, format: date }
+        status: { type: string, enum: [ACTIVE, INACTIVE], default: ACTIVE }
+        officerUserIds:
+          type: array
+          items: { type: integer }
+    OfficeDetail:
+      allOf:
+        - { $ref: '#/components/schemas/OfficeListItem' }
+        - type: object
+          properties:
+            titleAm: { type: string, nullable: true }
+            titleOm: { type: string, nullable: true }
+            effectiveFrom: { type: string, format: date }
+            kpis:
+              type: object
+              properties:
+                pendingTasks: { type: integer }
+                avgTurnaroundDays: { type: number }
+                returned30d: { type: integer }
+                officers: { type: integer }
+            officers:
+              type: array
+              items: { $ref: '#/components/schemas/StaffItem' }
+            turnaroundWeeks:
+              type: array
+              items:
+                type: object
+                properties:
+                  weekLabel: { type: string }
+                  avgDays: { type: number }
+    StaffItem:
+      type: object
+      required: [userId, fullName, email, roleCode, status]
+      properties:
+        userId: { type: integer }
+        fullName: { type: string }
+        email: { type: string }
+        phone: { type: string, nullable: true }
+        officeId: { type: integer, nullable: true }
+        officeTitle: { type: string, nullable: true }
+        roleCode: { $ref: '#/components/schemas/RoleCode' }
+        roleTitle: { type: string }
+        openTasks: { type: integer }
+        avgTurnaroundDays: { type: number, nullable: true }
+        status: { type: string, enum: [ACTIVE, INACTIVE, INVITED, EXPIRED] }
+        validFrom: { type: string, format: date, nullable: true }
+        validUntil: { type: string, format: date, nullable: true }
+    CreateOfficerRequest:
+      type: object
+      required: [fullName, email, officeId, validFrom]
+      properties:
+        fullName: { type: string }
+        email: { type: string, format: email, description: 'Lower case; must end with @aau.edu.et' }
+        phone: { type: string, nullable: true }
+        officeId: { type: integer }
+        validFrom: { type: string, format: date }
+        validUntil: { type: string, format: date, nullable: true }
+    CollegeSettings:
+      type: object
+      required: [college, labels, lostIdFee, managedBySystemAdmin]
+      properties:
+        college: { $ref: '#/components/schemas/CollegeRef' }
+        labels:
+          type: object
+          properties:
+            collegeAdminTitle: { type: string }
+            registrarTitle: { type: string }
+            allowedCollegeAdminTitles: { type: array, items: { type: string } }
+            allowedRegistrarTitles: { type: array, items: { type: string } }
+        lostIdFee:
+          type: object
+          properties:
+            amount: { type: number, nullable: true }
+            account: { type: string, nullable: true }
+            instructionsEn: { type: string, nullable: true }
+            source: { type: string, enum: [PLATFORM, COLLEGE] }
+        managedBySystemAdmin:
+          type: array
+          items: { type: string }
+    CollegeSettingsUpdate:
+      type: object
+      properties:
+        labels:
+          type: object
+          properties:
+            collegeAdminTitle: { type: string }
+            registrarTitle: { type: string }
+        lostIdFee:
+          type: object
+          properties:
+            amount: { type: number, minimum: 0 }
+            account: { type: string, maxLength: 160 }
+            instructionsEn: { type: string, maxLength: 500 }
+    AuditItem:
+      type: object
+      required: [auditRef, occurredAt, action, target]
+      properties:
+        auditRef: { type: string, example: AUD-2026-000231 }
+        occurredAt: { type: string, format: date-time }
+        actorName: { type: string, nullable: true, description: Null for system }
+        actorRoleTitle: { type: string, nullable: true, description: Title in force at the time }
+        collegeCode: { type: string, nullable: true }
+        action: { type: string }
+        target: { type: string }
+        detail: { type: string, nullable: true }
+    ManagedAnnouncement:
+      type: object
+      required: [announcementId, scope, category, title, status, isPinned, canEdit]
+      properties:
+        announcementId: { type: integer }
+        scope: { type: string, enum: [UNIVERSITY, COLLEGE] }
+        collegeId: { type: integer, nullable: true }
+        category: { type: string, enum: [NOTICE, DEADLINE] }
+        title: { type: string }
+        body: { type: string }
+        audienceStudents: { type: boolean }
+        audienceStaff: { type: boolean }
+        status: { type: string, enum: [DRAFT, SCHEDULED, PUBLISHED, UNPUBLISHED] }
+        publishAt: { type: string, format: date-time, nullable: true }
+        isPinned: { type: boolean }
+        languages:
+          type: array
+          items: { type: string, enum: [en, am, om] }
+        canEdit: { type: boolean, description: False for university announcements seen by a College Administrator }
+    AnnouncementInput:
+      type: object
+      required: [category, scope, titleEn, bodyEn, publishMode]
+      properties:
+        category: { type: string, enum: [NOTICE, DEADLINE] }
+        scope: { type: string, enum: [UNIVERSITY, COLLEGE] }
+        collegeId: { type: integer, nullable: true, description: Required for COLLEGE scope when the caller is a System Administrator }
+        audienceStudents: { type: boolean, default: true }
+        audienceStaff: { type: boolean, default: true }
+        publishMode: { type: string, enum: [DRAFT, NOW, SCHEDULE] }
+        publishAt: { type: string, format: date-time, nullable: true, description: Required for SCHEDULE }
+        isPinned: { type: boolean, default: false }
+        titleEn: { type: string, maxLength: 200 }
+        bodyEn: { type: string, maxLength: 4000 }
+
+    # ------------------------------------------------------------- system administrator
+    AdminDashboard:
+      type: object
+      required: [kpis, collegesGlance, needsAttention, integrations, recentChanges]
+      properties:
+        kpis:
+          type: array
+          items: { $ref: '#/components/schemas/Kpi' }
+        collegesGlance:
+          type: array
+          items:
+            type: object
+            properties:
+              collegeId: { type: integer }
+              code: { type: string }
+              name: { type: string }
+              campus: { type: string }
+              administratorName: { type: string, nullable: true }
+              pending: { type: integer }
+              overdue: { type: integer }
+              avgTurnaroundDays: { type: number, nullable: true }
+        needsAttention:
+          type: array
+          items: { type: string }
+        integrations:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              status: { type: string, enum: [CONNECTED, DEGRADED, NOT_APPROVED] }
+              note: { type: string, nullable: true }
+        recentChanges:
+          type: array
+          items:
+            type: object
+            properties:
+              date: { type: string, format: date }
+              text: { type: string }
+    CollegeInput:
+      type: object
+      required: [code, nameEn, campus]
+      properties:
+        code: { type: string, maxLength: 10 }
+        nameEn: { type: string }
+        nameAm: { type: string, nullable: true }
+        nameOm: { type: string, nullable: true }
+        campus: { type: string }
+    AdminCollege:
+      type: object
+      required: [collegeId, code, nameEn, campus, status]
+      properties:
+        collegeId: { type: integer }
+        code: { type: string }
+        nameEn: { type: string }
+        nameAm: { type: string, nullable: true }
+        nameOm: { type: string, nullable: true }
+        campus: { type: string }
+        status: { type: string, enum: [ACTIVE, INACTIVE] }
+        programCount: { type: integer }
+        administrator:
+          type: object
+          nullable: true
+          properties:
+            userId: { type: integer }
+            fullName: { type: string }
+        openRequests: { type: integer }
+        officeCount: { type: integer }
+        staffAccounts: { type: integer }
+        usesKennedyForLocalLibrary: { type: boolean, description: True when the campus is covered by a CAMPUS cross-college rule }
+    DepartmentItem:
+      type: object
+      required: [departmentId, nameEn, status]
+      properties:
+        departmentId: { type: integer }
+        nameEn: { type: string }
+        status: { type: string, enum: [ACTIVE, INACTIVE] }
+    ProgramInput:
+      type: object
+      required: [nameEn, level, modality]
+      properties:
+        departmentId: { type: integer, nullable: true }
+        nameEn: { type: string }
+        level: { $ref: '#/components/schemas/Level' }
+        modality: { $ref: '#/components/schemas/Modality' }
+        track: { type: string, nullable: true }
+    ProgramItem:
+      allOf:
+        - { $ref: '#/components/schemas/ProgramInput' }
+        - type: object
+          required: [programId, status]
+          properties:
+            programId: { type: integer }
+            departmentName: { type: string, nullable: true }
+            status: { type: string, enum: [ACTIVE, INACTIVE] }
+    AdminCollegeDetail:
+      allOf:
+        - { $ref: '#/components/schemas/AdminCollege' }
+        - type: object
+          properties:
+            programs:
+              type: array
+              items: { $ref: '#/components/schemas/ProgramItem' }
+            departments:
+              type: array
+              items: { $ref: '#/components/schemas/DepartmentItem' }
+            overdue: { type: integer }
+    CreateCollegeAdminRequest:
+      type: object
+      required: [fullName, email, validFrom]
+      properties:
+        fullName: { type: string }
+        email: { type: string, format: email }
+        phone: { type: string, nullable: true }
+        validFrom: { type: string, format: date }
+        validUntil: { type: string, format: date, nullable: true }
+    CreateUserRequest:
+      type: object
+      required: [fullName, email]
+      properties:
+        fullName: { type: string }
+        email: { type: string, format: email }
+        phone: { type: string, nullable: true }
+    AdminUserItem:
+      type: object
+      required: [userId, fullName, email, status]
+      properties:
+        userId: { type: integer }
+        fullName: { type: string }
+        email: { type: string }
+        roleCode: { allOf: [ { $ref: '#/components/schemas/RoleCode' } ], nullable: true }
+        roleTitle: { type: string, nullable: true }
+        scopeLabel: { type: string, nullable: true, description: 'For example "CNCS · Registrar Office" or "Global"' }
+        collegeCode: { type: string, nullable: true }
+        officeTitle: { type: string, nullable: true }
+        validUntil: { type: string, format: date, nullable: true }
+        status: { type: string, enum: [ACTIVE, INACTIVE, INVITED, EXPIRED] }
+    AssignmentInput:
+      type: object
+      required: [roleCode, scopeType, validFrom]
+      properties:
+        roleCode: { $ref: '#/components/schemas/RoleCode' }
+        scopeType: { $ref: '#/components/schemas/ScopeType' }
+        collegeId: { type: integer, nullable: true }
+        officeId: { type: integer, nullable: true }
+        validFrom: { type: string, format: date }
+        validUntil: { type: string, format: date, nullable: true }
+    AssignmentResult:
+      type: object
+      required: [assignment, resultingPermissions]
+      properties:
+        assignment: { $ref: '#/components/schemas/Assignment' }
+        resultingPermissions:
+          type: array
+          items:
+            type: object
+            properties:
+              text: { type: string }
+              allowed: { type: boolean }
+    RoleMatrix:
+      type: object
+      required: [roles, permissions, granted]
+      properties:
+        roles:
+          type: array
+          items:
+            type: object
+            properties:
+              roleCode: { $ref: '#/components/schemas/RoleCode' }
+              title: { type: string }
+        permissions:
+          type: array
+          items:
+            type: object
+            properties:
+              permissionCode: { type: string }
+              description: { type: string }
+        granted:
+          type: array
+          items:
+            type: object
+            properties:
+              roleCode: { $ref: '#/components/schemas/RoleCode' }
+              permissionCode: { type: string }
+    DisplayTitleItem:
+      type: object
+      required: [roleCode, defaultTitleEn, titles]
+      properties:
+        roleCode: { $ref: '#/components/schemas/RoleCode' }
+        defaultTitleEn: { type: string }
+        titles:
+          type: object
+          properties:
+            en: { type: string }
+            am: { type: string, nullable: true }
+            om: { type: string, nullable: true }
+        collegeOverrides:
+          type: array
+          items:
+            type: object
+            properties:
+              collegeId: { type: integer }
+              collegeCode: { type: string }
+              language: { type: string, enum: [en, am, om] }
+              title: { type: string }
+    DisplayTitleUpdate:
+      type: object
+      required: [roleCode, language, title]
+      properties:
+        roleCode: { $ref: '#/components/schemas/RoleCode' }
+        collegeId: { type: integer, nullable: true, description: 'Null sets the global template' }
+        language: { type: string, enum: [en, am, om] }
+        title: { type: string, maxLength: 160 }
+    FormTypeUpdate:
+      type: object
+      properties:
+        nameEn: { type: string }
+        nameAm: { type: string, nullable: true }
+        nameOm: { type: string, nullable: true }
+        officialFormNo: { type: string, nullable: true }
+        formNoStatus: { $ref: '#/components/schemas/FormNoStatus' }
+        purposeEn: { type: string, nullable: true }
+        recordNoteEn: { type: string, nullable: true }
+        returnLimitDays: { type: integer, nullable: true, minimum: 1 }
+        status: { type: string, enum: [ACTIVE, INACTIVE] }
+    FormTypeDetail:
+      type: object
+      required: [typeCode, refCode, name, formNoStatus, formNoLabel, status, fields, documents, payments]
+      properties:
+        typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+        refCode: { type: string }
+        name: { type: string }
+        officialFormNo: { type: string, nullable: true }
+        formNoStatus: { $ref: '#/components/schemas/FormNoStatus' }
+        formNoLabel: { type: string }
+        purpose: { type: string, nullable: true }
+        recordNote: { type: string, nullable: true }
+        returnLimitDays: { type: integer, nullable: true }
+        returnLimitField: { type: string, nullable: true }
+        status: { type: string, enum: [ACTIVE, INACTIVE] }
+        fields:
+          type: array
+          items: { $ref: '#/components/schemas/FieldDefinition' }
+        documents:
+          type: array
+          items: { $ref: '#/components/schemas/DocumentRequirement' }
+        payments:
+          type: array
+          items: { $ref: '#/components/schemas/PaymentTypeDef' }
+    WorkflowListItem:
+      type: object
+      required: [typeCode, formName, formNoLabel, activeVersion, officeCount, conditionalCount]
+      properties:
+        typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+        formName: { type: string }
+        officialFormNo: { type: string, nullable: true }
+        formNoLabel: { type: string }
+        activeVersion: { type: integer }
+        effectiveFrom: { type: string, format: date, nullable: true }
+        officeCount: { type: integer }
+        conditionalCount: { type: integer }
+        draftVersion: { type: integer, nullable: true }
+    StageDef:
+      type: object
+      required: [sequenceNo, officeTypeCode, officeTypeTitle, responsibleRoleCode, conditionType, isMandatory, isLockedLast]
+      properties:
+        stageId: { type: integer, nullable: true }
+        sequenceNo: { type: integer }
+        officeTypeCode: { $ref: '#/components/schemas/OfficeTypeCode' }
+        officeTypeTitle: { type: string }
+        responsibleRoleCode: { $ref: '#/components/schemas/RoleCode' }
+        conditionType: { type: string, enum: [ALWAYS, STUDENT_FLAG] }
+        conditionField: { type: string, nullable: true, enum: [is_foreign] }
+        conditionValue: { type: string, nullable: true, enum: ['true', 'false'] }
+        conditionLabel: { type: string, nullable: true, example: Foreign students only }
+        isMandatory: { type: boolean, description: Mandatory when it applies }
+        isLockedLast: { type: boolean }
+        scopeRuleLabel:
+          type: string
+          description: Read-only, derived from cross_college_scope, for example "Own college; Kennedy Library for 6 Kilo campus" (DC-12, DC-13)
+    StageInput:
+      type: object
+      required: [officeTypeCode, responsibleRoleCode, conditionType, isMandatory]
+      properties:
+        officeTypeCode: { $ref: '#/components/schemas/OfficeTypeCode' }
+        responsibleRoleCode: { $ref: '#/components/schemas/RoleCode' }
+        conditionType: { type: string, enum: [ALWAYS, STUDENT_FLAG] }
+        conditionField: { type: string, nullable: true, enum: [is_foreign] }
+        conditionValue: { type: string, nullable: true, enum: ['true', 'false'] }
+        isMandatory: { type: boolean }
+    WorkflowCheck:
+      type: object
+      required: [code, passed, severity, message]
+      properties:
+        code: { type: string, enum: [REGISTRAR_LAST, NO_MANDATORY_BYPASS, CONDITIONAL_HAS_RULE, OFFICE_TYPE_EXISTS, COLLEGES_WITHOUT_OFFICE] }
+        passed: { type: boolean }
+        severity: { type: string, enum: [BLOCKING, WARNING] }
+        message: { type: string }
+    WorkflowDetail:
+      type: object
+      required: [workflowId, typeCode, versionNo, status, stages]
+      properties:
+        workflowId: { type: integer }
+        typeCode: { $ref: '#/components/schemas/FormTypeCode' }
+        versionNo: { type: integer }
+        status: { type: string, enum: [DRAFT, ACTIVE, RETIRED] }
+        effectiveFrom: { type: string, format: date, nullable: true }
+        changeNote: { type: string, nullable: true }
+        stages:
+          type: array
+          items: { $ref: '#/components/schemas/StageDef' }
+        checks:
+          type: array
+          items: { $ref: '#/components/schemas/WorkflowCheck' }
+    WorkflowDraftUpdate:
+      type: object
+      required: [effectiveFrom, stages]
+      properties:
+        effectiveFrom: { type: string, format: date }
+        changeNote: { type: string, nullable: true, maxLength: 500 }
+        stages:
+          type: array
+          minItems: 2
+          items: { $ref: '#/components/schemas/StageInput' }
+    CrossCollegeScopeInput:
+      type: object
+      required: [officeId, formTypeCode, officeTypeCode, appliesTo]
+      properties:
+        officeId: { type: integer }
+        formTypeCode: { $ref: '#/components/schemas/FormTypeCode' }
+        officeTypeCode: { $ref: '#/components/schemas/OfficeTypeCode' }
+        appliesTo: { type: string, enum: [ALL_COLLEGES, CAMPUS] }
+        campus: { type: string, nullable: true, description: Required when appliesTo is CAMPUS }
+        status: { type: string, enum: [ACTIVE, INACTIVE], default: ACTIVE }
+    CrossCollegeScope:
+      allOf:
+        - { $ref: '#/components/schemas/CrossCollegeScopeInput' }
+        - type: object
+          required: [scopeId, officeTitle]
+          properties:
+            scopeId: { type: integer }
+            officeTitle: { type: string }
+    ReminderRule:
+      type: object
+      required: [officeTypeCode, officeTypeTitle, reminderAfterDays, overdueAfterDays]
+      properties:
+        officeTypeCode: { $ref: '#/components/schemas/OfficeTypeCode' }
+        officeTypeTitle: { type: string }
+        reminderAfterDays: { type: number, minimum: 0.5 }
+        overdueAfterDays: { type: number, minimum: 1, description: Must be greater than reminderAfterDays }
+        escalatedTo: { type: string, example: College Administrator, description: Display only; escalation always goes to the owning college's College Administrator }
+    PlatformSettings:
+      type: object
+      required: [general, deadlines, uploads, session, notifications, reminders]
+      properties:
+        general:
+          type: object
+          properties:
+            defaultLanguage: { type: string, enum: [en, am, om] }
+            activeYear: { type: integer, example: 2026 }
+            pdfLanguage: { type: string, enum: [en, am, om] }
+        deadlines:
+          type: object
+          properties:
+            withdrawalDate: { type: string, format: date, nullable: true }
+        uploads:
+          type: object
+          properties:
+            allowedMime:
+              type: array
+              items: { type: string }
+            maxMb: { type: integer, minimum: 1, maximum: 20 }
+        session:
+          type: object
+          properties:
+            inactivityMinutes: { type: integer, minimum: 5, maximum: 120 }
+        notifications:
+          type: object
+          properties:
+            emailTargetMinutes: { type: integer }
+            emailRetryLimit: { type: integer }
+        reminders:
+          type: array
+          items: { $ref: '#/components/schemas/ReminderRule' }
+    PlatformSettingsUpdate:
+      type: object
+      properties:
+        general: { type: object, properties: { defaultLanguage: { type: string, enum: [en, am, om] }, activeYear: { type: integer }, pdfLanguage: { type: string, enum: [en, am, om] } } }
+        deadlines: { type: object, properties: { withdrawalDate: { type: string, format: date, nullable: true } } }
+        uploads: { type: object, properties: { allowedMime: { type: array, items: { type: string } }, maxMb: { type: integer } } }
+        session: { type: object, properties: { inactivityMinutes: { type: integer } } }
+        notifications: { type: object, properties: { emailTargetMinutes: { type: integer }, emailRetryLimit: { type: integer } } }
+        reminders:
+          type: array
+          items: { $ref: '#/components/schemas/ReminderRule' }
+    ImportRowError:
+      type: object
+      required: [rowNo, message]
+      properties:
+        rowNo: { type: integer }
+        fieldName: { type: string, nullable: true }
+        message: { type: string, example: Domain not allowed }
+    ImportBatch:
+      type: object
+      required: [batchId, dataset, fileName, status, totalRows, validRows, errorRows]
+      properties:
+        batchId: { type: integer }
+        dataset: { type: string, enum: [COLLEGES, DEPARTMENTS, PROGRAMS, STUDENTS] }
+        fileName: { type: string }
+        status: { type: string, enum: [VALIDATED, IMPORTED, FAILED] }
+        totalRows: { type: integer }
+        validRows: { type: integer }
+        errorRows: { type: integer }
+        errors:
+          type: array
+          items: { $ref: '#/components/schemas/ImportRowError' }
+        preview:
+          type: array
+          description: First 50 rows with a per-row result
+          items:
+            type: object
+            properties:
+              rowNo: { type: integer }
+              cells: { type: object, additionalProperties: { type: string } }
+              result: { type: string, example: OK }
+        importedByName: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        importedAt: { type: string, format: date-time, nullable: true }
