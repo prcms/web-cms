@@ -1,0 +1,27 @@
+{
+  "name": "aau-clearance",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "setup": "node scripts/setup.js",
+    "seed": "npm --workspace=backend run seed",
+    "db:reset": "node scripts/db-reset.js",
+    "dev": "concurrently -n api,web -c blue,green \"npm --workspace=backend run dev\" \"npm --workspace=frontend run dev\"",
+    "test": "npm --workspace=backend test && npm --workspace=frontend test",
+    "lint": "npm --workspace=backend run lint && npm --workspace=frontend run lint",
+    "build": "npm --workspace=frontend run build"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0",
+    "prettier": "^3.4.2"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  }
+}

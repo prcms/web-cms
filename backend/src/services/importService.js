@@ -1,0 +1,338 @@
+import { parse } from 'csv-parse/sync';
+import {
+  MODALITY,
+  SPONSORSHIP_STATUS,
+  STUDY_LEVEL,
+} from '../config/constants.js';
+import { withTransaction } from '../db/tx.js';
+import { writeAudit } from './auditService.js';
+import { relativeDate, toMysqlDatetime } from '../utils/dates.js';
+import { Errors, ERROR_CODES } from '../utils/errors.js';
+
+const VALID_ACADEMIC_STATUS = new Set(['ACTIVE', 'DROPPED', 'WITHDRAWN', 'GRADUATED', 'LEFT']);
+const VALID_SPONSORSHIP = new Set(Object.values(SPONSORSHIP_STATUS));
+const VALID_LEVEL = new Set(Object.values(STUDY_LEVEL));
+const VALID_MODALITY = new Set(Object.values(MODALITY));
+
+/**
+ * Pure CSV parser and validator for System Admin Data Import (SA-20, FR-053, BR-052).
+ * Never imports Express.
+ */
+export function parseAndValidateCsv(dataset, csvText, { allowedDomain = 'aau.edu.et' } = {}) {
+  let records;
+  try {
+    records = parse(String(csvText || ''), {
+      columns: true,
+      skip_empty_lines: true,
+      trim: true,
+    });
+  } catch (err) {
+    throw Errors.validation('CSV file could not be parsed.', [
+      { field: 'file', message: err.message },
+    ]);
+  }
+
+  const validRows = [];
+  const errors = [];
+  const seenKeys = new Set();
+
+  records.forEach((raw, idx) => {
+    const rowNo = idx + 2; // header is row 1
+    if (dataset === 'COLLEGES') {
+      const code = String(raw.code || '').trim().toUpperCase();
+      const nameEn = String(raw.name_en || raw.name || '').trim();
+      const campus = String(raw.campus || '').trim();
+      if (!code) errors.push({ rowNo, fieldName: 'code', message: 'College code is required.' });
+      else if (seenKeys.has(code)) errors.push({ rowNo, fieldName: 'code', message: 'Duplicate college code in file.' });
+      else if (!nameEn) errors.push({ rowNo, fieldName: 'name_en', message: 'College name is required.' });
+      else if (!campus) errors.push({ rowNo, fieldName: 'campus', message: 'Campus is required.' });
+      else {
+        seenKeys.add(code);
+        validRows.push({ rowNo, code, nameEn, campus });
+      }
+      return;
+    }
+
+    if (dataset === 'DEPARTMENTS') {
+      const collegeCode = String(raw.college_code || '').trim().toUpperCase();
+      const nameEn = String(raw.name_en || raw.name || '').trim();
+      if (!collegeCode) errors.push({ rowNo, fieldName: 'college_code', message: 'college_code is required.' });
+      else if (!nameEn) errors.push({ rowNo, fieldName: 'name_en', message: 'Department name is required.' });
+      else validRows.push({ rowNo, collegeCode, nameEn });
+      return;
+    }
+
+    if (dataset === 'PROGRAMS') {
+      const collegeCode = String(raw.college_code || '').trim().toUpperCase();
+      const nameEn = String(raw.name_en || raw.name || '').trim();
+      const level = String(raw.level || 'UNDERGRADUATE').trim().toUpperCase();
+      const modality = String(raw.modality || 'REGULAR').trim().toUpperCase();
+      if (!collegeCode || !nameEn) {
+        errors.push({ rowNo, fieldName: 'name_en', message: 'college_code and name_en are required.' });
+      } else if (!VALID_LEVEL.has(level)) {
+        errors.push({ rowNo, fieldName: 'level', message: 'Invalid level (UNDERGRADUATE or GRADUATE).' });
+      } else if (!VALID_MODALITY.has(modality)) {
+        errors.push({ rowNo, fieldName: 'modality', message: 'Invalid modality (REGULAR or EVENING).' });
+      } else {
+        validRows.push({
+          rowNo,
+          collegeCode,
+          departmentName: String(raw.department_name || '').trim() || null,
+          nameEn,
+          level,
+          modality,
+          track: String(raw.track || '').trim() || null,
+        });
+      }
+      return;
+    }
+
+    if (dataset === 'STUDENTS') {
+      const email = String(raw.university_email || raw.email || '').trim().toLowerCase();
+      const fullName = String(raw.full_name || '').trim();
+      const studentNumber = String(raw.student_number || '').trim();
+      const collegeCode = String(raw.college_code || '').trim().toUpperCase();
+      const programName = String(raw.program_name || raw.program || '').trim();
+      const level = String(raw.level || 'UNDERGRADUATE').trim().toUpperCase();
+      const modality = String(raw.modality || 'REGULAR').trim().toUpperCase();
+      const sponsorship = String(raw.sponsorship_status || 'GOVERNMENT_SPONSORED')
+        .trim()
+        .toUpperCase();
+      const academicStatus = String(raw.academic_status || 'ACTIVE').trim().toUpperCase();
+
+      if (!email || !email.endsWith(`@${allowedDomain}`)) {
+        errors.push({ rowNo, fieldName: 'university_email', message: `Domain not allowed (must be @${allowedDomain}).` });
+      } else if (!fullName) {
+        errors.push({ rowNo, fieldName: 'full_name', message: 'full_name is required.' });
+      } else if (!studentNumber) {
+        errors.push({ rowNo, fieldName: 'student_number', message: 'student_number is required.' });
+      } else if (seenKeys.has(studentNumber)) {
+        errors.push({ rowNo, fieldName: 'student_number', message: 'Duplicate student_number in file.' });
+      } else if (!collegeCode || !programName) {
+        errors.push({ rowNo, fieldName: 'college_code', message: 'college_code and program_name are required.' });
+      } else if (!VALID_LEVEL.has(level) || !VALID_MODALITY.has(modality)) {
+        errors.push({ rowNo, fieldName: 'level', message: 'Invalid level or modality.' });
+      } else if (!VALID_SPONSORSHIP.has(sponsorship)) {
+        errors.push({ rowNo, fieldName: 'sponsorship_status', message: 'Invalid sponsorship_status.' });
+      } else if (!VALID_ACADEMIC_STATUS.has(academicStatus)) {
+        errors.push({ rowNo, fieldName: 'academic_status', message: 'Invalid academic_status.' });
+      } else {
+        seenKeys.add(studentNumber);
+        validRows.push({
+          rowNo,
+          email,
+          fullName,
+          studentNumber,
+          collegeCode,
+          departmentName: String(raw.department_name || '').trim() || null,
+          programName,
+          level,
+          modality,
+          sponsorshipStatus: sponsorship,
+          isForeign: sponsorship === SPONSORSHIP_STATUS.FOREIGN ? 1 : 0, // FR-053
+          academicStatus,
+          yearClass: raw.year_class ? Number(raw.year_class) : null,
+          semester: raw.semester ? Number(raw.semester) : null,
+        });
+      }
+    }
+  });
+
+  return {
+    totalRows: records.length,
+    validRows,
+    errors,
+  };
+}
+
+// Ephemeral in-memory cache of validated CSV payloads keyed by batchId until committed
+const pendingBatchRows = new Map();
+
+export async function createValidatedImportBatch({ dataset, fileName, csvText, userId }) {
+  const parsed = parseAndValidateCsv(dataset, csvText);
+
+  const batchId = await withTransaction(async (conn) => {
+    const [ins] = await conn.query(
+      `INSERT INTO import_batch (dataset, file_name, status, total_rows, valid_rows, error_rows, imported_by)
+       VALUES (?, ?, 'VALIDATED', ?, ?, ?, ?)`,
+      [dataset, fileName, parsed.totalRows, parsed.validRows.length, parsed.errors.length, userId]
+    );
+    const id = Number(ins.insertId);
+    for (const err of parsed.errors) {
+      await conn.query(
+        `INSERT INTO import_row_error (batch_id, row_no, field_name, message)
+         VALUES (?, ?, ?, ?)`,
+        [id, err.rowNo, err.fieldName, err.message]
+      );
+    }
+    return id;
+  });
+
+  pendingBatchRows.set(batchId, { dataset, validRows: parsed.validRows });
+
+  return {
+    batchId,
+    dataset,
+    fileName,
+    status: 'VALIDATED',
+    totalRows: parsed.totalRows,
+    validRows: parsed.validRows.length,
+    errorRows: parsed.errors.length,
+    errors: parsed.errors,
+  };
+}
+
+export async function commitImportBatch(batchId, { actorId, actorRoleCode }) {
+  const cached = pendingBatchRows.get(batchId);
+  if (!cached) {
+    throw Errors.conflict(
+      ERROR_CODES.IMPORT_NOT_VALID,
+      'Import batch payload expired or already committed. Please re-upload the CSV.'
+    );
+  }
+
+  return withTransaction(async (conn) => {
+    const [[batch]] = await conn.query(
+      'SELECT * FROM import_batch WHERE batch_id = ? FOR UPDATE',
+      [batchId]
+    );
+    if (!batch || batch.status !== 'VALIDATED') {
+      throw Errors.conflict(ERROR_CODES.IMPORT_NOT_VALID, 'Batch is not in VALIDATED state.');
+    }
+
+    let committed = 0;
+    const { dataset, validRows } = cached;
+
+    if (dataset === 'COLLEGES') {
+      for (const r of validRows) {
+        await conn.query(
+          `INSERT INTO college (code, name_en, campus, status)
+           VALUES (?, ?, ?, 'ACTIVE')
+           ON DUPLICATE KEY UPDATE name_en = VALUES(name_en), campus = VALUES(campus)`,
+          [r.code, r.nameEn, r.campus]
+        );
+        committed += 1;
+      }
+    } else if (dataset === 'DEPARTMENTS') {
+      for (const r of validRows) {
+        const [[col]] = await conn.query('SELECT college_id FROM college WHERE code = ? LIMIT 1', [
+          r.collegeCode,
+        ]);
+        if (!col) continue;
+        await conn.query(
+          `INSERT INTO department (college_id, name_en, status)
+           VALUES (?, ?, 'ACTIVE')
+           ON DUPLICATE KEY UPDATE status = 'ACTIVE'`,
+          [col.college_id, r.nameEn]
+        );
+        committed += 1;
+      }
+    } else if (dataset === 'PROGRAMS') {
+      for (const r of validRows) {
+        const [[col]] = await conn.query('SELECT college_id FROM college WHERE code = ? LIMIT 1', [
+          r.collegeCode,
+        ]);
+        if (!col) continue;
+        let deptId = null;
+        if (r.departmentName) {
+          const [[d]] = await conn.query(
+            'SELECT department_id FROM department WHERE college_id = ? AND name_en = ? LIMIT 1',
+            [col.college_id, r.departmentName]
+          );
+          deptId = d?.department_id ?? null;
+        }
+        await conn.query(
+          `INSERT INTO program (college_id, department_id, name_en, level, modality, track, status)
+           VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE')`,
+          [col.college_id, deptId, r.nameEn, r.level, r.modality, r.track]
+        );
+        committed += 1;
+      }
+    } else if (dataset === 'STUDENTS') {
+      const [[studentRole]] = await conn.query(
+        "SELECT role_id FROM role WHERE role_code = 'ROLE_STUDENT' LIMIT 1"
+      );
+      for (const r of validRows) {
+        const [[col]] = await conn.query('SELECT college_id FROM college WHERE code = ? LIMIT 1', [
+          r.collegeCode,
+        ]);
+        if (!col) continue;
+        const [[prog]] = await conn.query(
+          'SELECT program_id, department_id FROM program WHERE college_id = ? AND name_en = ? AND level = ? AND modality = ? LIMIT 1',
+          [col.college_id, r.programName, r.level, r.modality]
+        );
+        if (!prog) continue;
+
+        await conn.query(
+          `INSERT INTO user_account (university_email, full_name, status, language)
+           VALUES (?, ?, 'ACTIVE', 'en')
+           ON DUPLICATE KEY UPDATE full_name = VALUES(full_name)`,
+          [r.email, r.fullName]
+        );
+        const [[uRow]] = await conn.query(
+          'SELECT user_id FROM user_account WHERE university_email = ? LIMIT 1',
+          [r.email]
+        );
+        await conn.query(
+          `INSERT INTO student_profile
+             (user_id, student_number, college_id, program_id, department_id, modality, level,
+              is_foreign, sponsorship_status, academic_status, year_class, semester, import_batch_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE
+             sponsorship_status = VALUES(sponsorship_status),
+             is_foreign = VALUES(is_foreign),
+             academic_status = VALUES(academic_status),
+             import_batch_id = VALUES(import_batch_id)`,
+          [
+            uRow.user_id,
+            r.studentNumber,
+            col.college_id,
+            prog.program_id,
+            prog.department_id,
+            r.modality,
+            r.level,
+            r.isForeign,
+            r.sponsorshipStatus,
+            r.academicStatus,
+            r.yearClass,
+            r.semester,
+            batchId,
+          ]
+        );
+        if (studentRole) {
+          const [[ra]] = await conn.query(
+            "SELECT assignment_id FROM role_assignment WHERE user_id = ? AND role_id = ? AND status = 'ACTIVE' LIMIT 1",
+            [uRow.user_id, studentRole.role_id]
+          );
+          if (!ra) {
+            await conn.query(
+              `INSERT INTO role_assignment (user_id, role_id, scope_type, college_id, valid_from, status)
+               VALUES (?, ?, 'COLLEGE', ?, ?, 'ACTIVE')`,
+              [uRow.user_id, studentRole.role_id, col.college_id, relativeDate(0)]
+            );
+          }
+        }
+        committed += 1;
+      }
+    }
+
+    await conn.query(
+      "UPDATE import_batch SET status = 'IMPORTED', imported_at = ? WHERE batch_id = ?",
+      [toMysqlDatetime(new Date()), batchId]
+    );
+    await writeAudit(
+      {
+        actorId,
+        actorRoleCode,
+        action: 'DATA_IMPORT_COMMITTED',
+        entityType: 'IMPORT_BATCH',
+        entityId: batchId,
+        detail: { dataset, committed },
+      },
+      { db: conn }
+    );
+
+    pendingBatchRows.delete(batchId);
+    return { batchId, dataset, status: 'IMPORTED', committed };
+  });
+}

@@ -1,0 +1,135 @@
+import { OFFICE_ROLE_CODES } from '../auth/RoleGuard.jsx';
+
+/**
+ * Role navigation definition matching docs/02_ROLES_AND_ROUTES.md section 4.
+ * Post-pilot items are intentionally omitted (never rendered in pilot).
+ */
+export function getNavGroupsForUser(user) {
+  if (!user) return [];
+  const role = user.primaryRoleCode;
+  const officeType = user.office?.officeTypeCode;
+
+  if (role === 'ROLE_STUDENT') {
+    return [
+      {
+        id: 'student-main',
+        labelKey: null,
+        items: [
+          { to: '/student', labelKey: 'nav.dashboard', icon: 'LayoutDashboard', end: true },
+          { to: '/announcements', labelKey: 'nav.announcements', icon: 'Megaphone' },
+          {
+            to: '/student/request',
+            labelKey: 'nav.request',
+            icon: 'PlusCircle',
+            children: [
+              { to: '/student/request/UNDERGRADUATE', labelKey: 'nav.requestUndergraduate' },
+              { to: '/student/request/EVENING', labelKey: 'nav.requestEvening' },
+              { to: '/student/request/GRADUATE', labelKey: 'nav.requestGraduate' },
+              { to: '/student/request/LOST_ID', labelKey: 'nav.requestLostId' },
+            ],
+          },
+          { to: '/student/requests', labelKey: 'nav.statusTracking', icon: 'ListChecks' },
+        ],
+      },
+    ];
+  }
+
+  if (OFFICE_ROLE_CODES.includes(role)) {
+    const queueLabel = officeType === 'LIBRARY' ? 'nav.libraryQueue' : 'nav.taskQueue';
+    const items = [
+      { to: '/office', labelKey: 'nav.dashboard', icon: 'LayoutDashboard', end: true },
+      { to: '/office/tasks', labelKey: queueLabel, icon: 'Inbox' },
+      { to: '/office/decisions', labelKey: 'nav.myDecisions', icon: 'FileCheck2' },
+      { to: '/announcements', labelKey: 'nav.announcements', icon: 'Megaphone' },
+    ];
+    if (role === 'ROLE_REGISTRAR_OFFICER') {
+      items.push({ to: '/office/records', labelKey: 'nav.completedRecords', icon: 'Archive' });
+    }
+    if (role === 'ROLE_CAMPUS_POLICE_OFFICER') {
+      items.push({ to: '/office/access-log', labelKey: 'nav.myAccessLog', icon: 'Shield' });
+    }
+    return [{ id: 'office-main', labelKey: null, items }];
+  }
+
+  if (role === 'ROLE_COLLEGE_ADMIN') {
+    return [
+      {
+        id: 'ca-supervise',
+        labelKey: 'nav.groupSupervise',
+        items: [
+          { to: '/college', labelKey: 'nav.dashboard', icon: 'LayoutDashboard', end: true },
+          { to: '/college/requests', labelKey: 'nav.collegeRequests', icon: 'ListChecks' },
+        ],
+      },
+      {
+        id: 'ca-offices',
+        labelKey: 'nav.groupOfficesPeople',
+        items: [
+          { to: '/college/offices', labelKey: 'nav.offices', icon: 'Building2' },
+          { to: '/college/staff', labelKey: 'nav.staffAssignments', icon: 'Users' },
+        ],
+      },
+      {
+        id: 'ca-records',
+        labelKey: 'nav.groupRecords',
+        items: [{ to: '/college/records', labelKey: 'nav.completedRecords', icon: 'Archive' }],
+      },
+      {
+        id: 'ca-college',
+        labelKey: 'nav.groupCollege',
+        items: [
+          { to: '/college/announcements', labelKey: 'nav.announcements', icon: 'Megaphone' },
+          { to: '/college/settings', labelKey: 'nav.collegeSettings', icon: 'Settings' },
+          { to: '/college/audit', labelKey: 'nav.auditLog', icon: 'Shield' },
+        ],
+      },
+    ];
+  }
+
+  if (role === 'ROLE_SYSTEM_ADMIN') {
+    return [
+      {
+        id: 'sa-platform',
+        labelKey: 'nav.groupPlatform',
+        items: [{ to: '/admin', labelKey: 'nav.dashboard', icon: 'LayoutDashboard', end: true }],
+      },
+      {
+        id: 'sa-org',
+        labelKey: 'nav.groupOrganisation',
+        items: [
+          { to: '/admin/colleges', labelKey: 'nav.colleges', icon: 'Building2' },
+          { to: '/admin/users', labelKey: 'nav.usersRoles', icon: 'Users' },
+          { to: '/admin/roles', labelKey: 'nav.rolesPermissions', icon: 'Shield' },
+          { to: '/admin/titles', labelKey: 'nav.displayTitles', icon: 'FileText' },
+        ],
+      },
+      {
+        id: 'sa-workflows',
+        labelKey: 'nav.groupWorkflows',
+        items: [
+          { to: '/admin/workflows', labelKey: 'nav.formWorkflows', icon: 'GitBranch' },
+          { to: '/admin/cross-college', labelKey: 'nav.crossCollegeOffices', icon: 'Globe' },
+        ],
+      },
+      {
+        id: 'sa-config',
+        labelKey: 'nav.groupConfiguration',
+        items: [
+          { to: '/admin/settings', labelKey: 'nav.platformSettings', icon: 'Settings' },
+          { to: '/admin/import', labelKey: 'nav.dataImport', icon: 'Upload' },
+          { to: '/admin/ai-knowledge', labelKey: 'nav.aiKnowledge', icon: 'Sparkles' },
+        ],
+      },
+      {
+        id: 'sa-oversight',
+        labelKey: 'nav.groupOversight',
+        items: [
+          { to: '/admin/audit', labelKey: 'nav.auditLog', icon: 'BookOpen' },
+          { to: '/admin/announcements', labelKey: 'nav.announcements', icon: 'Megaphone' },
+        ],
+      },
+    ];
+  }
+
+  return [];
+}

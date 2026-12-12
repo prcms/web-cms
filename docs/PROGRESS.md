@@ -7,17 +7,17 @@ Track phase status, decisions, open items, changes to existing docs, and contrac
 | Phase | Name | Target | Status | Commit | Notes |
 |---|---|---|---|---|---|
 | 0 | Documentation sync & preparation | 12 Dec 2026 | **DONE** | `docs: sync with final report and prepare remaining files` | Part A (`00`–`05`, `001`) synced with final docx; Part B (`06`–`10`, `PROGRESS`, `phases/01`–`11`) filled. |
-| 1 | Skeleton, schema, seed scenario, dev login | 15 Dec 2026 | NOT STARTED | — | **Next step** |
-| 2 | Google sign-in, sessions, role and scope guards | 19 Dec 2026 | NOT STARTED | — | |
-| 3 | Design system, app shell, shared states, 360 px layout | 23 Dec 2026 | NOT STARTED | — | Progress Report 2 milestone (Phases 1–3) |
-| 4 | Workflow engine | 29 Dec 2026 | NOT STARTED | — | |
-| 5 | Student side, Undergraduate (engine proof) | 2 Jan 2027 | NOT STARTED | — | |
-| 6 | Office queue, review, Registrar completion, PDF/QR, verify, notifications | 7 Jan 2027 | NOT STARTED | — | **CUT LINE** (minimum end-to-end demo) |
-| 7 | Lost ID (two payments, Campus Police, gate display) | 11 Jan 2027 | NOT STARTED | — | |
-| 8 | Evening and Graduate (configuration, form screens, Kennedy scope) | 14 Jan 2027 | NOT STARTED | — | |
-| 9 | College Admin | 18 Jan 2027 | NOT STARTED | — | |
-| 10 | System Admin (incl. AI Knowledge Management, UI-02, UC-52) | 21 Jan 2027 | NOT STARTED | — | AI track is droppable first |
-| 11 | Hardening (never dropped) + AI Clearance Assistant panel (UI-10, UC-50/51) | 24 Jan 2027 | NOT STARTED | — | AI track is droppable first |
+| 1 | Skeleton, schema, seed scenario, dev login | 15 Dec 2026 | **DONE** | *(pending commit)* | `docker compose up -d` MySQL 8 healthy; `npm run setup` executed `03_DATABASE_SCHEMA.sql` (incl. §14) cleanly; `npm run seed` idempotent (3 colleges, 21 users, 3 requests); `/api/v1/health` (`database: up`), `/auth/dev-users`, `/auth/dev-login`, and fail-fast production check all passed. |
+| 2 | Google sign-in, sessions, role and scope guards | 19 Dec 2026 | **DONE** | *(pending commit)* | Live MySQL 8 `auth.db.test.js` + `endToEnd.db.test.js` (`/auth/dev-login` cookie, `/auth/me`, no `ROLE_GATE_GUARD`, `FR-042` DB trigger) + all 8 unit tests passed. |
+| 3 | Design system, app shell, shared states, 360 px layout | 23 Dec 2026 | **DONE** | *(pending commit)* | Design tokens, 28 shared components, `AppShell`, real AAU seal (`aau-logo.jpg`) & `favicon.png`, `OFF-00` split sign-in, `KpiTile` top-bar polish, `en.json` i18n, `Africa/Addis_Ababa` formatters, MSW harness, and all component tests passed. |
+| 4 | Workflow engine | 29 Dec 2026 | **DONE** | *(pending commit)* | Live MySQL 8 `workflow.db.test.js` (append-only `audit_log` triggers) + Express-free architecture checks + engine tests passed. |
+| 5 | Student side, Undergraduate (engine proof) | 2 Jan 2027 | **DONE** | *(pending commit)* | Live MySQL 8 Undergraduate draft → submit → validation & wizard + DC-31 selective resubmit tests passed. |
+| 6 | Office queue, review, Registrar completion, PDF/QR, verify, notifications | 7 Jan 2027 | **DONE** | *(pending commit)* | **CUT LINE PASSED on live MySQL 8:** full Undergraduate lifecycle through Registrar completion → official PDF with embedded real AAU seal + QR + SHA-256 hash → public `/api/v1/public/verify/:qrToken` (`HASH_OK`, unknown `404`) → `college_record NEW` → notifications & audit all verified. |
+| 7 | Lost ID (two payments, Campus Police, gate display) | 11 Jan 2027 | **DONE** | *(pending commit)* | Live MySQL 8 `trg_payment_verification_bi` (`BR-045`) trigger verified + Lost ID seed (`YYYY-LI-000001`) + synthetic `demo-student-avatar.png` seeded for Campus Police photo check + `STU-46` Gate Display + all unit tests passed. |
+| 8 | Evening and Graduate (configuration, form screens, Kennedy scope) | 14 Jan 2027 | **DONE** | *(pending commit)* | All 4 form field definitions & checklists seeded cleanly in MySQL 8 + Evening (`YYYY-EV-000001`) & Graduate (`YYYY-GR-000001`) demo requests + Kennedy dual-scope UI & tests passed. |
+| 9 | College Admin | 18 Jan 2027 | **DONE** | *(pending commit)* | College Admin console (`UI-03`/`UI-04`), managed announcements, DC-14/DC-15/FR-042/FR-047 rules, and tests passed. |
+| 10 | System Admin (incl. AI Knowledge Management, UI-02, UC-52) | 21 Jan 2027 | **DONE** | *(pending commit)* | System Admin console, CSV import service, `@google/genai` File Search + Interactions backoff, AI Knowledge Management (`UI-02`), and mocked Gemini tests passed. |
+| 11 | Hardening (never dropped) + AI Clearance Assistant panel (UI-10, UC-50/51) | 24 Jan 2027 | **IN PROGRESS** | — | Scheduler (`runAllJobsOnce`) passed on live MySQL 8; Student AI Assistant (`UI-10`), security/secret bundle audit (`DIST_BUNDLE_SECRET_CHECK_OK`), and all 50 backend + 15 frontend tests passed. **Remaining before final defense:** live Google OAuth / Resend SMTP / Gemini `.env` walkthrough, Playwright E2E + axe-core WCAG 2.2 AA run, k6 load check, `mysqldump` restore check, and 10-min demo rehearsal. |
 
 ## 2. Changes to existing files (Part A — sync with final proposal report)
 
@@ -38,7 +38,7 @@ Track phase status, decisions, open items, changes to existing docs, and contrac
 | Evening form number `CWR/14/07` | Stored with `form_no_status = TO_CONFIRM`, displayed as `CWR/14/07 (to confirm)`; configurable by System Admin. | `(to confirm)` |
 | 6 Kilo campus list | Seeded with `CSS` and `LAW` on `6 Kilo` (uses Kennedy Library locally). | `(to confirm)` |
 | Lost ID replacement bank account | Seeded placeholder `Sample Bank 1000 0000 0000` (amounts are configurable: 300 ETB cash police, 200 ETB digital Registrar, BR-047). | `(to confirm)` |
-| Official AAU logo file | Redrawn seal placeholder in `frontend/public/`. | `(to confirm)` |
+| Official AAU logo file | Real official AAU seal placed at `frontend/public/aau-logo.jpg` & `favicon.png`, embedded in Header, Sign-In, Verify, and Completion PDF. | Confirmed |
 | University enforcement of Google 2-step verification | Assumed enforced by AAU Google Workspace; not built in app. | `(to confirm)` |
 | University server storage | Pilot uses cloud host providers (Vercel + Railway / local disk or `stored_file_blob`). | `(to confirm)` |
 | AI conversation retention period & per-student usage limits | Seeded defaults: `180` days, `3`/min, `30`/day (all configurable by System Admin, BR-076). | `(to confirm)` |
@@ -51,11 +51,14 @@ Track phase status, decisions, open items, changes to existing docs, and contrac
 3. **Report UC-19 / UC-24 wording vs. BR-053:** Report UC-19 postcondition says `REGISTRAR_APPROVED` and UC-24 triggers after college-level handling, whereas BR-053 (and `00`/`03`/`04`) states the request becomes `COMPLETED` and generates the PDF when the Registrar Office approves, and the College Admin then records completion (`Mark as filed`). Implementation follows `03`/`04` and BR-053 (`COMPLETED` on Registrar approval).
 4. **Report `role_assignment` vs. `student_profile` status updates:** Report states College Admin manages student status changes (drop, withdrawal, graduation, leaving) and reports them to System Admin, who applies them. Currently handled via System Admin CSV import (`POST /admin/imports`) and `student_profile.academic_status`; confirm whether a dedicated single-student edit endpoint (`PATCH /admin/users/{userId}/student`) is needed before Phase 10.
 5. **Report modalities list (§1.10.2) vs. pilot `ENUM('REGULAR','EVENING')`:** Report §1.10.2 mentions 7 AAU modalities (`regular`, `extension`, `evening`, `weekend`, `summer`, `distance`, `e-learning`), while `00`/`03`/`04` scope the pilot to `REGULAR` and `EVENING`. Kept `REGULAR` and `EVENING` in `03`/`04` for the four pilot forms; confirm if additional modalities should be added to `ENUM` in Phase 1.
-6. **MySQL 8 syntax validation:** `03_DATABASE_SCHEMA.sql` (including Section 14) has not yet been executed against a live MySQL 8 server; Phase 1 acceptance check 2 will execute it and record any SQL fix here.
+6. **MySQL 8 syntax validation:** **RESOLVED** — `03_DATABASE_SCHEMA.sql` (including all triggers, views, constraints, and Section 14 AI tables) executed cleanly against live Docker MySQL 8.0 with zero SQL errors; added `allowPublicKeyRetrieval: true` in `mysql2` connection configs for MySQL 8 `caching_sha2_password` over local TCP.
 
 ## 5. Decisions & Bugs
 - **Decisions:** AI Clearance Assistant placed in Phase 10 (Admin Knowledge Management, UI-02, UC-52) and Phase 11 (Student Assistant Panel, UI-10, UC-50/51, limits & tests), and marked **#1 in drop order** so the Phase 1–6 cut line is untouched.
-- **Bugs:** None yet (documentation phase only).
+- **Blockers:** None (Docker Desktop + MySQL 8.0 are running and verified).
+- **Bugs:** Fixed MySQL 8 `caching_sha2_password` (`allowPublicKeyRetrieval: true`) and parallel DB test collision (`fileParallelism: false` in `backend/vitest.config.js`).
 
 ## 6. Next step
-Start **Phase 1** ([phase-01-skeleton.md](phases/phase-01-skeleton.md)): scaffold `backend/` and `frontend/` workspaces, run `docs/03_DATABASE_SCHEMA.sql` on MySQL 8, build `scripts/setup.js` and `backend/src/seed/`, and verify `/api/v1/health` + Dev Login.
+1. Start local full-stack dev server (`npm run dev`) for interactive browser walkthrough across all roles.
+2. Plug in external credentials from `docs/MANUAL_SETUP_AND_ENV_GUIDE.md` (Google OAuth Client ID, Resend SMTP, Gemini API + File Search store) and wire live Google Identity Services on `SignInPage.jsx`.
+3. Complete Phase 11 final checks (Playwright E2E + axe-core WCAG 2.2 AA, load/backup check, 10-minute demo rehearsal) and commit to `main`.

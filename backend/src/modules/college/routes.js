@@ -1,0 +1,121 @@
+import { Router } from 'express';
+import { ROLE_CODE } from '../../config/constants.js';
+import { requireSession } from '../../middleware/session.js';
+import { requireRole } from '../../middleware/requireRole.js';
+import { validateBody } from '../../middleware/validate.js';
+import {
+  remindOfficeSchema,
+  reassignTaskSchema,
+  createOfficeSchema,
+  updateOfficeSchema,
+  createOfficerSchema,
+  updateCollegeSettingsSchema,
+} from './schemas.js';
+import {
+  getCollegeDashboard,
+  listCollegeRequests,
+  getCollegeRequest,
+  listOverdueTasks,
+  remindOfficeTask,
+  reassignCollegeTask,
+  listUnassignedTasks,
+  listCollegeOffices,
+  createCollegeOffice,
+  updateCollegeOffice,
+  deactivateCollegeOffice,
+  listCollegeStaff,
+  createCollegeOfficer,
+  deactivateCollegeOfficer,
+  listCollegeRecords,
+  getCollegeRecord,
+  markRecordFiled,
+  getCollegeSettings,
+  updateCollegeSettings,
+  listCollegeAudit,
+  listCollegeDepartments,
+} from './service.js';
+
+export function buildCollegeRouter({ sessionMiddleware = requireSession } = {}) {
+  const router = Router();
+  const guard = [sessionMiddleware, requireRole(ROLE_CODE.COLLEGE_ADMIN)];
+  const wrap = (fn) => async (req, res, next) => {
+    try {
+      const out = await fn(req);
+      res.status(out?.__status || 200).json(out?.__data ?? out);
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  router.get('/dashboard', ...guard, wrap((req) => getCollegeDashboard(req.auth)));
+  router.get('/requests', ...guard, wrap((req) => listCollegeRequests(req.auth, req.query)));
+  router.get('/requests/:requestId', ...guard, wrap((req) => getCollegeRequest(req.auth, Number(req.params.requestId))));
+  router.get('/overdue', ...guard, wrap((req) => listOverdueTasks(req.auth)));
+  router.post(
+    '/tasks/:taskId/remind',
+    ...guard,
+    validateBody(remindOfficeSchema),
+    wrap((req) => remindOfficeTask(req.auth, Number(req.params.taskId), req.body))
+  );
+  router.post(
+    '/tasks/:taskId/reassign',
+    ...guard,
+    validateBody(reassignTaskSchema),
+    wrap((req) => reassignCollegeTask(req.auth, Number(req.params.taskId), req.body))
+  );
+  router.get('/tasks/unassigned', ...guard, wrap((req) => listUnassignedTasks(req.auth)));
+  router.post(
+    '/tasks/:taskId/assign',
+    ...guard,
+    validateBody(reassignTaskSchema),
+    wrap((req) => reassignCollegeTask(req.auth, Number(req.params.taskId), req.body))
+  );
+
+  router.get('/departments', ...guard, wrap((req) => listCollegeDepartments(req.auth)));
+  router.get('/offices', ...guard, wrap((req) => listCollegeOffices(req.auth)));
+  router.post(
+    '/offices',
+    ...guard,
+    validateBody(createOfficeSchema),
+    wrap(async (req) => ({ __status: 201, __data: await createCollegeOffice(req.auth, req.body) }))
+  );
+  router.patch(
+    '/offices/:officeId',
+    ...guard,
+    validateBody(updateOfficeSchema),
+    wrap((req) => updateCollegeOffice(req.auth, Number(req.params.officeId), req.body))
+  );
+  router.post(
+    '/offices/:officeId/deactivate',
+    ...guard,
+    wrap((req) => deactivateCollegeOffice(req.auth, Number(req.params.officeId)))
+  );
+
+  router.get('/staff', ...guard, wrap((req) => listCollegeStaff(req.auth)));
+  router.post(
+    '/staff',
+    ...guard,
+    validateBody(createOfficerSchema),
+    wrap(async (req) => ({ __status: 201, __data: await createCollegeOfficer(req.auth, req.body) }))
+  );
+  router.post(
+    '/staff/:userId/deactivate',
+    ...guard,
+    wrap((req) => deactivateCollegeOfficer(req.auth, Number(req.params.userId)))
+  );
+
+  router.get('/records', ...guard, wrap((req) => listCollegeRecords(req.auth, req.query)));
+  router.get('/records/:recordId', ...guard, wrap((req) => getCollegeRecord(req.auth, Number(req.params.recordId))));
+  router.post('/records/:recordId/file', ...guard, wrap((req) => markRecordFiled(req.auth, Number(req.params.recordId))));
+
+  router.get('/settings', ...guard, wrap((req) => getCollegeSettings(req.auth)));
+  router.patch(
+    '/settings',
+    ...guard,
+    validateBody(updateCollegeSettingsSchema),
+    wrap((req) => updateCollegeSettings(req.auth, req.body))
+  );
+  router.get('/audit', ...guard, wrap((req) => listCollegeAudit(req.auth, req.query)));
+
+  return router;
+}

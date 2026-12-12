@@ -1,0 +1,100 @@
+import { getEnv } from '../../config/env.js';
+import { verifyGoogleIdToken } from '../../services/googleVerifier.js';
+import { resolveRoleTitles } from '../../services/displayTitles.js';
+import {
+  pickPrimaryAssignment,
+  getInactivityMinutes,
+  signSessionToken,
+  buildSessionUser,
+} from '../../services/sessionService.js';
+import { Errors, ERROR_CODES } from '../../utils/errors.js';
+import { findSeededUsers, findUserSessionByEmail, markSignIn } from './repo.js';
+
+export async function listDevUsers() {
+  const rows = await findSeededUsers();
+  return rows.map((r) => ({
+    email: r.email,
+    fullName: r.fullName,
+    roleTitle: r.roleTitle,
+    collegeCode: r.collegeCode ?? null,
+  }));
+}
+
+async function issueSessionForRecord(record, { googleSubject = null } = {}) {
+  if (record.user.status === 'INACTIVE') {
+    throw Errors.forbidden(ERROR_CODES.ACCOUNT_INACTIVE, 'This account is inactive.');
+  }
+
+  const primary = pickPrimaryAssignment(record.assignments);
+  if (!primary) {
+    throw Errors.forbidden(ERROR_CODES.NO_ROLE, 'No role is assigned to this account.');
+  }
+
+  await markSignIn(record.user.user_id, { googleSubject });
+
+  const env = getEnv();
+  const inactivityMinutes = await getInactivityMinutes();
+  const { token, maxAgeMs, expiresAt } = signSessionToken(
+    { userId: record.user.user_id, roleCode: primary.role_code },
+    { env, inactivityMinutes }
+  );
+
+  let roleTitles = new Map();
+  try {
+    roleTitles = await resolveRoleTitles({
+      collegeId: primary.college_id ?? record.student?.college_id ?? null,
+      language: record.user.language || 'en',
+    });
+  } catch {
+    roleTitles = new Map();
+  }
+
+  const sessionUser = buildSessionUser({
+    user: record.user,
+    assignments: record.assignments,
+    student: record.student,
+    unreadNotifications: record.unreadNotifications,
+    expiresAt,
+    roleTitles,
+  });
+
+  return { token, maxAgeMs, sessionUser };
+}
+
+export async function performDevLogin(email) {
+  const record = await findUserSessionByEmail(email);
+  if (!record) {
+    throw Errors.notFound('Seeded user not found.');
+  }
+  return issueSessionForRecord(record);
+}
+
+export async function performGoogleSignIn(idToken, { verifyFn = null } = {}) {
+  const verified = await verifyGoogleIdToken(idToken, { verifyFn });
+  const record = await findUserSessionByEmail(verified.email);
+  if (!record) {
+    throw Errors.forbidden(ERROR_CODES.NO_ROLE, 'No role is assigned to this account.');
+  }
+  return issueSessionForRecord(record, { googleSubject: verified.googleSubject });
+}
+
+export async function getCurrentSessionUser(auth) {
+  let roleTitles = new Map();
+  try {
+    roleTitles = await resolveRoleTitles({
+      collegeId: auth.primaryAssignment?.college_id ?? auth.student?.college_id ?? null,
+      language: auth.user.language || 'en',
+    });
+  } catch {
+    roleTitles = new Map();
+  }
+
+  return buildSessionUser({
+    user: auth.user,
+    assignments: auth.assignments,
+    student: auth.student,
+    unreadNotifications: auth.unreadNotifications,
+    expiresAt: auth.expiresAt,
+    roleTitles,
+  });
+}

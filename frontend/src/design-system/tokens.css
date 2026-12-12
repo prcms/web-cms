@@ -1,0 +1,43 @@
+/* AAU Clearance Management System design tokens (07_DESIGN_TOKENS_AND_COMPONENTS.md) */
+:root {
+  --color-navy: #12397A;
+  --color-navy-dark: #0C2654;
+  --color-primary: #1D5FB4;
+  --color-primary-hover: #174C92;
+
+  --color-stripe-red: #B91C1C;
+  --color-stripe-gold: #D97706;
+  --color-stripe-blue: #12397A;
+
+  --color-success: #15803D;
+  --color-success-bg: #DCFCE7;
+  --color-success-text: #166534;
+
+  --color-warning: #B45309;
+  --color-warning-bg: #FEF3C7;
+  --color-warning-text: #92400E;
+
+  --color-danger: #B91C1C;
+  --color-danger-bg: #FEE2E2;
+  --color-danger-text: #991B1B;
+
+  --color-neutral: #475569;
+  --color-neutral-bg: #F1F5F9;
+  --color-neutral-text: #334155;
+
+  --color-info: #1D4ED8;
+  --color-info-bg: #DBEAFE;
+  --color-info-text: #1E40AF;
+
+  --color-bg: #F8FAFC;
+  --color-surface: #FFFFFF;
+  --color-border: #E2E8F0;
+  --color-text: #0F172A;
+  --color-text-muted: #475569;
+
+  --font-sans: 'Inter', 'Noto Sans Ethiopic', system-ui, -apple-system, sans-serif;
+  --sidebar-width: 256px;
+  --sidebar-collapsed: 64px;
+  --header-height-desktop: 64px;
+  --header-height-mobile: 56px;
+}

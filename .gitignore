@@ -1,7 +1,13 @@
 node_modules/
 .env
+backend/.env
+frontend/.env
 dist/
+frontend/dist/
 uploads/
+storage/
+backend/storage/
+coverage/
 *.zip
 # Images and media assets (not included in Git pushes)
 *.png
@@ -16,3 +22,7 @@ uploads/
 *.tiff
 *.avif
 *.heic
+# Keep official app branding and synthetic demo avatar tracked
+!frontend/public/aau-logo.jpg
+!frontend/public/favicon.png
+!backend/src/seed/assets/demo-student-avatar.png

@@ -1,0 +1,681 @@
+import { ROLE_CODE } from '../../config/constants.js';
+import { getPool } from '../../db/pool.js';
+import { withTransaction } from '../../db/tx.js';
+import { writeAudit } from '../../services/auditService.js';
+import { configService } from '../../services/configService.js';
+import {
+  assertAauStaffEmail,
+  assertNoAdminRegistrarConflict,
+} from '../college/service.js';
+import { formatFormNoLabel } from '../forms/service.js';
+import { parsePagination, paginatedResult } from '../../utils/pagination.js';
+import { relativeDate, toMysqlDatetime } from '../../utils/dates.js';
+import { Errors, ERROR_CODES } from '../../utils/errors.js';
+
+/**
+ * Pure validation for workflow draft publish (BR-015):
+ * The final stage must always be REGISTRAR with is_locked_last = 1.
+ */
+export function validateWorkflowStagesForPublish(stages = []) {
+  if (!Array.isArray(stages) || stages.length === 0) {
+    return { valid: false, issues: ['Workflow must contain at least one stage.'] };
+  }
+  const ordered = [...stages].sort((a, b) => Number(a.sequence_no) - Number(b.sequence_no));
+  const last = ordered[ordered.length - 1];
+  const issues = [];
+  if (last.office_type_code !== 'REGISTRAR' || !last.is_locked_last) {
+    issues.push(
+      'The final stage of every active workflow must be the Registrar Office with is_locked_last = 1 (BR-015).'
+    );
+  }
+  return { valid: issues.length === 0, issues };
+}
+
+/**
+ * Pure validation for reminder/overdue settings: overdueAfterDays must strictly exceed reminderAfterDays.
+ */
+export function validatePlatformSettingsPayload(body = {}) {
+  if (
+    body.reminderAfterDays !== undefined &&
+    body.overdueAfterDays !== undefined &&
+    Number(body.overdueAfterDays) <= Number(body.reminderAfterDays)
+  ) {
+    throw Errors.validation('Overdue threshold must be greater than reminder threshold.', [
+      { field: 'overdueAfterDays', message: 'Must exceed reminderAfterDays.' },
+    ]);
+  }
+}
+
+export async function getAdminDashboard() {
+  const db = getPool();
+  const [[colCounts]] = await db.query(
+    "SELECT COUNT(*) AS total, SUM(status = 'ACTIVE') AS active FROM college"
+  );
+  const [[userCounts]] = await db.query(
+    "SELECT COUNT(*) AS total_users FROM user_account WHERE status = 'ACTIVE'"
+  );
+  const [[reqAgg]] = await db.query(
+    `SELECT
+       COUNT(*) AS total,
+       SUM(status = 'IN_REVIEW') AS in_review,
+       SUM(status = 'RETURNED') AS returned,
+       SUM(status = 'COMPLETED') AS completed
+      FROM clearance_request`
+  );
+  const [[aiDocs]] = await db.query(
+    "SELECT COUNT(*) AS indexed_docs FROM knowledge_document_version WHERE indexing_status = 'INDEXED'"
+  );
+
+  // Aggregates only — System Admin never sees individual clearance request content (FR-017)
+  return {
+    aggregates: {
+      collegesTotal: Number(colCounts?.total ?? 0),
+      collegesActive: Number(colCounts?.active ?? 0),
+      activeUsers: Number(userCounts?.total_users ?? 0),
+      requestsTotal: Number(reqAgg?.total ?? 0),
+      requestsInReview: Number(reqAgg?.in_review ?? 0),
+      requestsReturned: Number(reqAgg?.returned ?? 0),
+      requestsCompleted: Number(reqAgg?.completed ?? 0),
+      indexedKnowledgeVersions: Number(aiDocs?.indexed_docs ?? 0),
+    },
+    health: {
+      database: 'OK',
+      emailAdapter: process.env.EMAIL_MODE || 'console',
+      aiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_FILE_SEARCH_STORE),
+    },
+  };
+}
+
+export async function listColleges(query = {}) {
+  const where = ['1=1'];
+  const params = [];
+  if (query.campus) {
+    where.push('c.campus = ?');
+    params.push(query.campus);
+  }
+  if (query.status) {
+    where.push('c.status = ?');
+    params.push(query.status);
+  }
+
+  const [rows] = await getPool().query(
+    `SELECT c.college_id, c.code, c.name_en, c.campus, c.status,
+            (SELECT u.full_name
+               FROM role_assignment ra
+               JOIN role r ON r.role_id = ra.role_id
+               JOIN user_account u ON u.user_id = ra.user_id
+              WHERE ra.college_id = c.college_id AND r.role_code = 'ROLE_COLLEGE_ADMIN' AND ra.status = 'ACTIVE'
+              LIMIT 1) AS admin_name
+       FROM college c
+      WHERE ${where.join(' AND ')}
+      ORDER BY c.code`,
+    params
+  );
+
+  return rows.map((r) => ({
+    collegeId: Number(r.college_id),
+    code: r.code,
+    name: r.name_en,
+    campus: r.campus,
+    status: r.status,
+    collegeAdminName: r.admin_name ?? null,
+  }));
+}
+
+export async function createCollege(auth, { code, name, campus }) {
+  const normalizedCode = code.trim().toUpperCase();
+  return withTransaction(async (conn) => {
+    const [[dup]] = await conn.query('SELECT college_id FROM college WHERE code = ? LIMIT 1', [
+      normalizedCode,
+    ]);
+    if (dup) {
+      throw Errors.conflict(
+        ERROR_CODES.DUPLICATE_CODE,
+        `A college with code "${normalizedCode}" already exists.`
+      );
+    }
+
+    const [ins] = await conn.query(
+      "INSERT INTO college (code, name_en, campus, status) VALUES (?, ?, ?, 'ACTIVE')",
+      [normalizedCode, name, campus]
+    );
+    const collegeId = Number(ins.insertId);
+    await writeAudit(
+      {
+        actorId: auth.userId,
+        actorRoleCode: auth.primaryRoleCode,
+        collegeId,
+        action: 'COLLEGE_CREATED',
+        entityType: 'COLLEGE',
+        entityId: collegeId,
+        detail: { code: normalizedCode, name, campus },
+      },
+      { db: conn }
+    );
+    return { collegeId, code: normalizedCode, name, campus, status: 'ACTIVE' };
+  });
+}
+
+export async function getCollegeDetail(collegeId) {
+  const db = getPool();
+  const [[col]] = await db.query('SELECT * FROM college WHERE college_id = ? LIMIT 1', [collegeId]);
+  if (!col) throw Errors.notFound();
+
+  const [departments] = await db.query(
+    'SELECT department_id, name_en, status FROM department WHERE college_id = ? ORDER BY name_en',
+    [collegeId]
+  );
+  const [programs] = await db.query(
+    'SELECT program_id, name_en, level, modality, track, status FROM program WHERE college_id = ? ORDER BY name_en',
+    [collegeId]
+  );
+  const [[admin]] = await db.query(
+    `SELECT u.user_id, u.full_name, u.university_email
+       FROM role_assignment ra
+       JOIN role r ON r.role_id = ra.role_id
+       JOIN user_account u ON u.user_id = ra.user_id
+      WHERE ra.college_id = ? AND r.role_code = 'ROLE_COLLEGE_ADMIN' AND ra.status = 'ACTIVE'
+      LIMIT 1`,
+    [collegeId]
+  );
+
+  return {
+    collegeId: Number(col.college_id),
+    code: col.code,
+    name: col.name_en,
+    campus: col.campus,
+    status: col.status,
+    collegeAdmin: admin
+      ? { userId: Number(admin.user_id), fullName: admin.full_name, email: admin.university_email }
+      : null,
+    departments: departments.map((d) => ({
+      departmentId: Number(d.department_id),
+      name: d.name_en,
+      status: d.status,
+    })),
+    programs: programs.map((p) => ({
+      programId: Number(p.program_id),
+      name: p.name_en,
+      level: p.level,
+      modality: p.modality,
+      track: p.track ?? null,
+      status: p.status,
+    })),
+  };
+}
+
+export async function createCollegeAdministrator(auth, collegeId, { email, fullName, validUntil = null }) {
+  const normalizedEmail = assertAauStaffEmail(email);
+  return withTransaction(async (conn) => {
+    const [[col]] = await conn.query('SELECT college_id FROM college WHERE college_id = ? LIMIT 1', [
+      collegeId,
+    ]);
+    if (!col) throw Errors.notFound();
+
+    const [[existingAdmin]] = await conn.query(
+      `SELECT ra.assignment_id
+         FROM role_assignment ra
+         JOIN role r ON r.role_id = ra.role_id
+        WHERE ra.college_id = ? AND r.role_code = 'ROLE_COLLEGE_ADMIN' AND ra.status = 'ACTIVE'
+        LIMIT 1`,
+      [collegeId]
+    );
+    if (existingAdmin) {
+      throw Errors.conflict(
+        ERROR_CODES.ADMIN_ALREADY_EXISTS,
+        'This college already has an active College Administrator (FR-010).'
+      );
+    }
+
+    const [[roleRow]] = await conn.query(
+      "SELECT role_id FROM role WHERE role_code = 'ROLE_COLLEGE_ADMIN' LIMIT 1"
+    );
+
+    const [[existingUser]] = await conn.query(
+      'SELECT user_id FROM user_account WHERE university_email = ? LIMIT 1',
+      [normalizedEmail]
+    );
+    let userId;
+    if (existingUser) {
+      userId = Number(existingUser.user_id);
+      const [roles] = await conn.query(
+        `SELECT r.role_code FROM role_assignment ra
+           JOIN role r ON r.role_id = ra.role_id
+          WHERE ra.user_id = ? AND ra.status = 'ACTIVE'`,
+        [userId]
+      );
+      assertNoAdminRegistrarConflict(
+        roles.map((r) => r.role_code),
+        ROLE_CODE.COLLEGE_ADMIN
+      );
+    } else {
+      const [ins] = await conn.query(
+        "INSERT INTO user_account (university_email, full_name, status, language) VALUES (?, ?, 'ACTIVE', 'en')",
+        [normalizedEmail, fullName]
+      );
+      userId = Number(ins.insertId);
+    }
+
+    await conn.query(
+      `INSERT INTO role_assignment
+         (user_id, role_id, scope_type, college_id, valid_from, valid_until, status, created_by)
+       VALUES (?, ?, 'COLLEGE', ?, ?, ?, 'ACTIVE', ?)`,
+      [userId, roleRow.role_id, collegeId, relativeDate(0), validUntil, auth.userId]
+    );
+
+    await writeAudit(
+      {
+        actorId: auth.userId,
+        actorRoleCode: auth.primaryRoleCode,
+        collegeId,
+        action: 'COLLEGE_ADMIN_CREATED',
+        entityType: 'USER_ACCOUNT',
+        entityId: userId,
+        detail: { email: normalizedEmail, collegeId },
+      },
+      { db: conn }
+    );
+
+    return { userId, email: normalizedEmail, fullName, collegeId };
+  });
+}
+
+export async function createDepartment(auth, collegeId, { name }) {
+  return withTransaction(async (conn) => {
+    const [ins] = await conn.query(
+      "INSERT INTO department (college_id, name_en, status) VALUES (?, ?, 'ACTIVE')",
+      [collegeId, name]
+    );
+    return { departmentId: Number(ins.insertId), collegeId, name };
+  });
+}
+
+export async function createProgram(auth, collegeId, { departmentId = null, name, level, modality, track = null }) {
+  return withTransaction(async (conn) => {
+    const [ins] = await conn.query(
+      `INSERT INTO program (college_id, department_id, name_en, level, modality, track, status)
+       VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE')`,
+      [collegeId, departmentId, name, level, modality, track]
+    );
+    return { programId: Number(ins.insertId), collegeId, name, level, modality };
+  });
+}
+
+export async function listStaffUsers(query = {}) {
+  const { page, pageSize, offset } = parsePagination(query);
+  const where = [
+    "NOT EXISTS (SELECT 1 FROM student_profile sp WHERE sp.user_id = u.user_id)",
+  ];
+  const params = [];
+  if (query.q) {
+    where.push('(u.full_name LIKE ? OR u.university_email LIKE ?)');
+    params.push(`%${query.q}%`, `%${query.q}%`);
+  }
+  const whereSql = where.join(' AND ');
+
+  const [[{ total }]] = await getPool().query(
+    `SELECT COUNT(*) AS total FROM user_account u WHERE ${whereSql}`,
+    params
+  );
+  const [rows] = await getPool().query(
+    `SELECT u.user_id, u.university_email, u.full_name, u.status,
+            GROUP_CONCAT(DISTINCT r.default_title SEPARATOR ', ') AS roles
+       FROM user_account u
+       LEFT JOIN role_assignment ra ON ra.user_id = u.user_id AND ra.status = 'ACTIVE'
+       LEFT JOIN role r ON r.role_id = ra.role_id
+      WHERE ${whereSql}
+      GROUP BY u.user_id, u.university_email, u.full_name, u.status
+      ORDER BY u.full_name
+      LIMIT ? OFFSET ?`,
+    [...params, pageSize, offset]
+  );
+
+  return paginatedResult({
+    page,
+    pageSize,
+    total: Number(total),
+    items: rows.map((r) => ({
+      userId: Number(r.user_id),
+      email: r.university_email,
+      fullName: r.full_name,
+      status: r.status,
+      roles: r.roles || 'No active role',
+    })),
+  });
+}
+
+export async function deactivateUser(auth, userId) {
+  return withTransaction(async (conn) => {
+    await conn.query("UPDATE user_account SET status = 'INACTIVE' WHERE user_id = ?", [userId]);
+    await conn.query("UPDATE role_assignment SET status = 'INACTIVE' WHERE user_id = ?", [userId]);
+    await writeAudit(
+      {
+        actorId: auth.userId,
+        actorRoleCode: auth.primaryRoleCode,
+        action: 'USER_DEACTIVATED',
+        entityType: 'USER_ACCOUNT',
+        entityId: userId,
+      },
+      { db: conn }
+    );
+    return { userId: Number(userId), status: 'INACTIVE' };
+  });
+}
+
+export async function getRolePermissionMatrix() {
+  const db = getPool();
+  const [roles] = await db.query(
+    'SELECT role_id, role_code, default_title, is_approving, is_pilot FROM role ORDER BY role_id'
+  );
+  const [perms] = await db.query(
+    `SELECT rp.role_id, p.permission_code, p.description
+       FROM role_permission rp
+       JOIN permission p ON p.permission_id = rp.permission_id
+      ORDER BY p.permission_code`
+  );
+  const byRole = new Map();
+  for (const p of perms) {
+    const list = byRole.get(Number(p.role_id)) || [];
+    list.push({ code: p.permission_code, description: p.description });
+    byRole.set(Number(p.role_id), list);
+  }
+  return roles.map((r) => ({
+    roleId: Number(r.role_id),
+    roleCode: r.role_code,
+    defaultTitle: r.default_title,
+    isApproving: Boolean(r.is_approving),
+    isPilot: Boolean(r.is_pilot),
+    permissions: byRole.get(Number(r.role_id)) || [],
+  }));
+}
+
+export async function listDisplayTitles() {
+  const [rows] = await getPool().query(
+    `SELECT r.role_id, r.role_code, r.default_title,
+            rt.title AS custom_title, rt.updated_at
+       FROM role r
+       LEFT JOIN role_title rt ON rt.role_id = r.role_id AND rt.college_id IS NULL AND rt.language = 'en'
+      WHERE r.is_pilot = 1
+      ORDER BY r.role_id`
+  );
+  return rows.map((r) => ({
+    roleId: Number(r.role_id),
+    roleCode: r.role_code,
+    defaultTitle: r.default_title,
+    effectiveTitle: r.custom_title || r.default_title,
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : null,
+  }));
+}
+
+export async function setDisplayTitle(auth, roleId, { title }) {
+  return withTransaction(async (conn) => {
+    await conn.query(
+      `INSERT INTO role_title (role_id, college_id, language, title, updated_by, updated_at)
+       VALUES (?, NULL, 'en', ?, ?, ?)
+       ON DUPLICATE KEY UPDATE title = VALUES(title), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)`,
+      [roleId, title, auth.userId, toMysqlDatetime(new Date())]
+    );
+    // FR-119/FR-120: never modifies role.role_code or historical audit_log.actor_title
+    await writeAudit(
+      {
+        actorId: auth.userId,
+        actorRoleCode: auth.primaryRoleCode,
+        action: 'DISPLAY_TITLE_UPDATED',
+        entityType: 'ROLE',
+        entityId: roleId,
+        detail: { title },
+      },
+      { db: conn }
+    );
+    return { roleId: Number(roleId), title };
+  });
+}
+
+export async function listWorkflows() {
+  const [rows] = await getPool().query(
+    `SELECT ft.form_type_id, ft.type_code, ft.name_en, ft.official_form_no, ft.form_no_status,
+            wd.workflow_id, wd.version_no, wd.status AS workflow_status, wd.effective_from,
+            (SELECT COUNT(*) FROM workflow_stage ws WHERE ws.workflow_id = wd.workflow_id) AS stage_count
+       FROM form_type ft
+       LEFT JOIN workflow_definition wd ON wd.form_type_id = ft.form_type_id AND wd.status = 'ACTIVE'
+      ORDER BY ft.form_type_id`
+  );
+  return rows.map((r) => ({
+    formTypeId: Number(r.form_type_id),
+    typeCode: r.type_code,
+    name: r.name_en,
+    formNoLabel: formatFormNoLabel(r.official_form_no, r.form_no_status),
+    activeWorkflowId: r.workflow_id ? Number(r.workflow_id) : null,
+    activeVersionNo: r.version_no ? Number(r.version_no) : null,
+    stageCount: Number(r.stage_count ?? 0),
+  }));
+}
+
+export async function getWorkflowDetail(typeCode) {
+  const db = getPool();
+  const [[ft]] = await db.query('SELECT * FROM form_type WHERE type_code = ? LIMIT 1', [typeCode]);
+  if (!ft) throw Errors.notFound();
+
+  const [versions] = await db.query(
+    'SELECT * FROM workflow_definition WHERE form_type_id = ? ORDER BY version_no DESC',
+    [ft.form_type_id]
+  );
+
+  const enriched = [];
+  for (const v of versions) {
+    const [stages] = await db.query(
+      `SELECT ws.*, ot.type_code AS office_type_code, ot.default_title_en AS office_type_title,
+              r.role_code, r.default_title AS role_title
+         FROM workflow_stage ws
+         JOIN office_type ot ON ot.office_type_id = ws.office_type_id
+         JOIN role r ON r.role_id = ws.responsible_role_id
+        WHERE ws.workflow_id = ?
+        ORDER BY ws.sequence_no`,
+      [v.workflow_id]
+    );
+    enriched.push({
+      workflowId: Number(v.workflow_id),
+      versionNo: Number(v.version_no),
+      status: v.status,
+      effectiveFrom: v.effective_from ? String(v.effective_from).slice(0, 10) : null,
+      changeNote: v.change_note ?? null,
+      stages: stages.map((s) => ({
+        stageId: Number(s.stage_id),
+        sequenceNo: Number(s.sequence_no),
+        officeTypeId: Number(s.office_type_id),
+        officeTypeCode: s.office_type_code,
+        officeTypeTitle: s.title_en || s.office_type_title,
+        roleCode: s.role_code,
+        roleTitle: s.role_title,
+        conditionType: s.condition_type,
+        conditionField: s.condition_field ?? null,
+        isMandatory: Boolean(s.is_mandatory),
+        isLockedLast: Boolean(s.is_locked_last),
+      })),
+    });
+  }
+
+  return {
+    formTypeId: Number(ft.form_type_id),
+    typeCode: ft.type_code,
+    name: ft.name_en,
+    formNoLabel: formatFormNoLabel(ft.official_form_no, ft.form_no_status),
+    versions: enriched,
+  };
+}
+
+export async function checkWorkflowDraft(workflowId) {
+  const [stages] = await getPool().query(
+    `SELECT ws.sequence_no, ws.is_locked_last, ot.type_code AS office_type_code
+       FROM workflow_stage ws
+       JOIN office_type ot ON ot.office_type_id = ws.office_type_id
+      WHERE ws.workflow_id = ?
+      ORDER BY ws.sequence_no`,
+    [workflowId]
+  );
+  const check = validateWorkflowStagesForPublish(stages);
+  if (!check.valid) {
+    throw Errors.conflict(ERROR_CODES.WORKFLOW_INVALID, check.issues.join(' '));
+  }
+  return { workflowId: Number(workflowId), valid: true, issues: [] };
+}
+
+export async function listCrossCollegeScopes() {
+  const [rows] = await getPool().query(
+    `SELECT ccs.scope_id, ccs.applies_to, ccs.campus, ccs.status,
+            o.office_id, o.title_en AS office_title,
+            ft.form_type_id, ft.type_code, ft.name_en AS form_name,
+            ot.type_code AS office_type_code
+       FROM cross_college_scope ccs
+       JOIN office o ON o.office_id = ccs.office_id
+       JOIN form_type ft ON ft.form_type_id = ccs.form_type_id
+       JOIN office_type ot ON ot.office_type_id = ccs.office_type_id
+      ORDER BY ccs.scope_id`
+  );
+  return rows.map((r) => ({
+    scopeId: Number(r.scope_id),
+    officeId: Number(r.office_id),
+    officeTitle: r.office_title,
+    formTypeId: Number(r.form_type_id),
+    typeCode: r.type_code,
+    formName: r.form_name,
+    officeTypeCode: r.office_type_code,
+    appliesTo: r.applies_to,
+    campus: r.campus ?? null,
+    status: r.status,
+  }));
+}
+
+export async function getPlatformSettings() {
+  const db = getPool();
+  const keys = [
+    'calendar.active_year',
+    'calendar.active_semester_label',
+    'deadline.withdrawal_date',
+    'reminder.after_days',
+    'reminder.overdue_after_days',
+    'notify.email_retry_limit',
+    'lost_id.fee_amount',
+    'lost_id.payment_account',
+    'chatbot.enabled',
+    'chatbot.per_student_per_minute',
+    'chatbot.per_student_per_day',
+    'chatbot.retention_days',
+  ];
+  const values = await Promise.all(keys.map((k) => configService.get(k, { db })));
+  const map = Object.fromEntries(keys.map((k, i) => [k, values[i]]));
+
+  return {
+    activeYear: Number(map['calendar.active_year'] ?? new Date().getUTCFullYear()),
+    activeSemesterLabel: String(map['calendar.active_semester_label'] ?? 'Semester II'),
+    withdrawalDeadline: map['deadline.withdrawal_date'] ?? null,
+    reminderAfterDays: Number(map['reminder.after_days'] ?? 2),
+    overdueAfterDays: Number(map['reminder.overdue_after_days'] ?? 3),
+    emailRetryLimit: Number(map['notify.email_retry_limit'] ?? 3),
+    lostIdFeeAmount: Number(map['lost_id.fee_amount'] ?? 200),
+    lostIdPaymentAccount: String(map['lost_id.payment_account'] ?? 'Sample Bank 1000 0000 0000'),
+    ai: {
+      enabled: Boolean(map['chatbot.enabled']),
+      perStudentPerMinute: Number(map['chatbot.per_student_per_minute'] ?? 3),
+      perStudentPerDay: Number(map['chatbot.per_student_per_day'] ?? 30),
+      retentionDays: Number(map['chatbot.retention_days'] ?? 180),
+    },
+  };
+}
+
+export async function updatePlatformSettings(auth, body) {
+  validatePlatformSettingsPayload(body);
+
+  const pairs = [
+    ['calendar.active_year', body.activeYear],
+    ['calendar.active_semester_label', body.activeSemesterLabel],
+    ['deadline.withdrawal_date', body.withdrawalDeadline],
+    ['reminder.after_days', body.reminderAfterDays],
+    ['reminder.overdue_after_days', body.overdueAfterDays],
+    ['notify.email_retry_limit', body.emailRetryLimit],
+    ['lost_id.fee_amount', body.lostIdFeeAmount],
+    ['lost_id.payment_account', body.lostIdPaymentAccount],
+    ['chatbot.enabled', body.chatbotEnabled],
+    ['chatbot.per_student_per_minute', body.chatbotPerStudentPerMinute],
+    ['chatbot.per_student_per_day', body.chatbotPerStudentPerDay],
+    ['chatbot.retention_days', body.chatbotRetentionDays],
+  ];
+
+  await withTransaction(async (conn) => {
+    for (const [key, val] of pairs) {
+      if (val === undefined) continue;
+      await conn.query(
+        `INSERT INTO system_configuration (config_key, scope_type, college_id, value_json, updated_by)
+         VALUES (?, 'PLATFORM', NULL, CAST(? AS JSON), ?)
+         ON DUPLICATE KEY UPDATE value_json = VALUES(value_json), updated_by = VALUES(updated_by)`,
+        [key, JSON.stringify({ value: val }), auth.userId]
+      );
+    }
+    await writeAudit(
+      {
+        actorId: auth.userId,
+        actorRoleCode: auth.primaryRoleCode,
+        action: 'PLATFORM_SETTINGS_UPDATED',
+        entityType: 'SYSTEM_CONFIGURATION',
+        detail: body,
+      },
+      { db: conn }
+    );
+  });
+
+  return getPlatformSettings();
+}
+
+export async function listGlobalAudit(query = {}) {
+  const { page, pageSize, offset } = parsePagination(query);
+  const [[{ total }]] = await getPool().query('SELECT COUNT(*) AS total FROM audit_log');
+  const [rows] = await getPool().query(
+    `SELECT al.audit_id, al.audit_ref, al.occurred_at, al.actor_role_code, al.actor_title,
+            al.action, al.entity_type, al.entity_id, u.full_name AS actor_name, c.code AS college_code
+       FROM audit_log al
+       LEFT JOIN user_account u ON u.user_id = al.actor_id
+       LEFT JOIN college c ON c.college_id = al.college_id
+      ORDER BY al.occurred_at DESC
+      LIMIT ? OFFSET ?`,
+    [pageSize, offset]
+  );
+
+  return paginatedResult({
+    page,
+    pageSize,
+    total: Number(total),
+    items: rows.map((r) => ({
+      auditId: Number(r.audit_id),
+      auditRef: r.audit_ref,
+      occurredAt: new Date(r.occurred_at).toISOString(),
+      actorName: r.actor_name || 'System',
+      actorRoleCode: r.actor_role_code ?? null,
+      collegeCode: r.college_code ?? 'GLOBAL',
+      action: r.action,
+      entityType: r.entity_type,
+      entityId: r.entity_id ? Number(r.entity_id) : null,
+    })),
+  });
+}
+
+export async function listImports() {
+  const [rows] = await getPool().query(
+    `SELECT ib.*, u.full_name AS imported_by_name
+       FROM import_batch ib
+       JOIN user_account u ON u.user_id = ib.imported_by
+      ORDER BY ib.created_at DESC
+      LIMIT 30`
+  );
+  return rows.map((r) => ({
+    batchId: Number(r.batch_id),
+    dataset: r.dataset,
+    fileName: r.file_name,
+    status: r.status,
+    totalRows: Number(r.total_rows),
+    validRows: Number(r.valid_rows),
+    errorRows: Number(r.error_rows),
+    importedByName: r.imported_by_name,
+    createdAt: new Date(r.created_at).toISOString(),
+    importedAt: r.imported_at ? new Date(r.imported_at).toISOString() : null,
+  }));
+}
